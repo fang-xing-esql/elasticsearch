@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.action.support.TransportAction;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.compute.operator.PageStreamPublisher;
@@ -33,6 +34,7 @@ public class EsqlStreamQueryRequest extends EsqlQueryRequest {
     private final ActionListener<EsqlStreamQueryAction.ResultStream> resultStreamListener;
     private final boolean dropNullColumns;
     private final Consumer<PageStreamPublisher.StreamFooter> preHeaderFailureFooterConsumer;
+    private final SubscribableListener<Void> storedFinalStatus;
 
     EsqlStreamQueryRequest(
         EsqlQueryRequest source,
@@ -48,10 +50,25 @@ public class EsqlStreamQueryRequest extends EsqlQueryRequest {
         boolean dropNullColumns,
         Consumer<PageStreamPublisher.StreamFooter> preHeaderFailureFooterConsumer
     ) {
+        this(source, resultStreamListener, dropNullColumns, preHeaderFailureFooterConsumer, new SubscribableListener<>());
+    }
+
+    /**
+     * @param storedFinalStatus given to the task of the query, see {@link EsqlStreamQueryRequestTask#storedFinalStatus()}. The caller
+     *                          also gives it to the response listener, which completes it
+     */
+    EsqlStreamQueryRequest(
+        EsqlQueryRequest source,
+        ActionListener<EsqlStreamQueryAction.ResultStream> resultStreamListener,
+        boolean dropNullColumns,
+        Consumer<PageStreamPublisher.StreamFooter> preHeaderFailureFooterConsumer,
+        SubscribableListener<Void> storedFinalStatus
+    ) {
         super(source);
         this.resultStreamListener = resultStreamListener;
         this.dropNullColumns = dropNullColumns;
         this.preHeaderFailureFooterConsumer = preHeaderFailureFooterConsumer;
+        this.storedFinalStatus = storedFinalStatus;
     }
 
     public ActionListener<EsqlStreamQueryAction.ResultStream> resultStreamListener() {
@@ -85,7 +102,8 @@ public class EsqlStreamQueryRequest extends EsqlQueryRequest {
             parentTaskId,
             headers,
             newTaskStatus(taskId),
-            StreamId.newStreamId(taskId)
+            StreamId.newStreamId(taskId),
+            storedFinalStatus
         );
     }
 }

@@ -14,6 +14,7 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.bulk.EscfBulkService;
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.common.breaker.CircuitBreaker;
@@ -202,6 +203,8 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     /** See {@link EsqlStreamQueryAction.ResultStream#limitFooter()}. {@code null} to build the line here. */
     private volatile Supplier<PageStreamPublisher.StreamFooter> limitFooter;
     private volatile SystemIndexStreamWriter writer;
+    /** See {@link EsqlStreamQueryRequestTask#storedFinalStatus()}. Never completed by a stream that has no such task. */
+    private volatile SubscribableListener<Void> storedFinalStatus = new SubscribableListener<>();
     private volatile Exception storeFailure;
     private volatile String streamId;
     private final AtomicLong rowsSeen = new AtomicLong();
@@ -496,9 +499,21 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                 List.of()
             );
         }
+        if (writer != null) {
+            // Both outcomes mean that nothing more will be stored. A failed writer may have left the status RUNNING: the one that waits
+            // reads the stored status.
+            writer.onFinished(ActionListener.running(() -> storedFinalStatus.onResponse(null)));
+        } else {
+            // Nothing is stored for this stream, so there is no final status to wait for.
+            storedFinalStatus.onResponse(null);
+        }
         resultStream.publisher().subscribe(subscriber);
         subscribed = true;
         requestNextPage();
+    }
+
+    void setStoredFinalStatus(SubscribableListener<Void> storedFinalStatus) {
+        this.storedFinalStatus = storedFinalStatus;
     }
 
     void onStoreFailure(Exception e) {
@@ -575,6 +590,10 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
             PageStreamPublisher p = publisher;
             if (p != null) {
                 p.failStream(e);
+            }
+            if (subscribed == false) {
+                // The stream never started, so no writer was created and nothing will be stored.
+                storedFinalStatus.onResponse(null);
             }
         }
     }

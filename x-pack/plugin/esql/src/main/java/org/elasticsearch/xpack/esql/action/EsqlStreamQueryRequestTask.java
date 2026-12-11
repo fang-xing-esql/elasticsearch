@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.action;
 
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.TaskId;
@@ -29,6 +30,7 @@ public class EsqlStreamQueryRequestTask extends CancellableTask {
 
     private final Status status;
     private final StreamId streamId;
+    private final SubscribableListener<Void> storedFinalStatus;
     private volatile Map<String, String> originHeaders;
 
     /**
@@ -55,9 +57,41 @@ public class EsqlStreamQueryRequestTask extends CancellableTask {
         EsqlQueryStatus status,
         StreamId streamId
     ) {
+        this(query, id, type, action, parentTaskId, headers, status, streamId, new SubscribableListener<>());
+    }
+
+    /**
+     * @param storedFinalStatus see {@link #storedFinalStatus()}. The response listener of the stream completes it, so it is made where
+     *                          both are known: by the code that creates the request
+     */
+    public EsqlStreamQueryRequestTask(
+        String query,
+        long id,
+        String type,
+        String action,
+        TaskId parentTaskId,
+        Map<String, String> headers,
+        EsqlQueryStatus status,
+        StreamId streamId,
+        SubscribableListener<Void> storedFinalStatus
+    ) {
         super(id, type, action, query, parentTaskId, headers);
         this.status = status;
         this.streamId = Objects.requireNonNull(streamId);
+        this.storedFinalStatus = Objects.requireNonNull(storedFinalStatus);
+    }
+
+    /**
+     * Completes when nothing more will be stored for this stream: the writer has stored the final status of the stream and it was
+     * acknowledged, or it failed and the stored status may still be {@code RUNNING}, or the stream stores nothing or never started.
+     * <p>
+     * A cancel ends this task before that, because the writer stores {@code CANCELED} after the task has ended. A delete of the stored
+     * stream waits for this, so that the final status does not bring back what it deleted.
+     * <p>
+     * A stream that ends without its writer being marked or failing never completes it: whoever waits needs a timeout.
+     */
+    public SubscribableListener<Void> storedFinalStatus() {
+        return storedFinalStatus;
     }
 
     /**

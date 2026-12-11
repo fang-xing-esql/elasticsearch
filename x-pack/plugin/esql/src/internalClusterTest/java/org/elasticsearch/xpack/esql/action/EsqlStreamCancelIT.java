@@ -161,6 +161,34 @@ public class EsqlStreamCancelIT extends AbstractPausableIntegTestCase {
         assertEndedByTheCancellation(stream.outcome(), stream.streamId());
     }
 
+    public void testStoredFinalStatusIsCompletedWhenTheFinalStatusIsStored() throws Exception {
+        holdBulksToTheStreamIndexAfterTheFirst();
+        RunningStream stream = startRunningStream(null);
+        cancelAndAwaitEnd(stream.task());
+        assertBusy(() -> {
+            synchronized (held) {
+                assertThat("the writer has sent its final bulk request", held.size(), greaterThan(0));
+            }
+        });
+        // The task has ended and the final status is on its way: nothing is complete yet.
+        assertThat(stream.task().storedFinalStatus().isDone(), equalTo(false));
+        releaseHeldBulks();
+        safeAwait(stream.task().storedFinalStatus());
+        assertThat(
+            "the final status is stored when the hook is completed",
+            status(stream.streamId()),
+            equalTo(StreamMetadata.Status.CANCELED)
+        );
+    }
+
+    public void testStoredFinalStatusIsCompletedWhenTheStreamCompletes() throws Exception {
+        RunningStream stream = startRunningStream(null);
+        scriptPermits.release(numberOfDocs());
+        stream.outcome();
+        safeAwait(stream.task().storedFinalStatus());
+        assertThat(status(stream.streamId()), equalTo(StreamMetadata.Status.COMPLETE));
+    }
+
     public void testTaskManagerCancelStopsTheWriterAfterTheResponseEndedAtTheLimit() throws Exception {
         int maxRows = between(1, pageSize() - 1);
         RunningStream stream = startRunningStream(maxRows);

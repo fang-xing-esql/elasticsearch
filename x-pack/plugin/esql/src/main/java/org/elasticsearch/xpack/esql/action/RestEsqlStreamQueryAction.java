@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.Build;
 import org.elasticsearch.action.bulk.EscfBulkService;
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.client.internal.node.NodeClient;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
@@ -256,11 +257,15 @@ public class RestEsqlStreamQueryAction extends BaseRestHandler {
                 keepAlive,
                 streamMetrics
             );
+            // The task of the query holds this, and the response listener completes it, see EsqlStreamQueryRequestTask#storedFinalStatus.
+            SubscribableListener<Void> storedFinalStatus = new SubscribableListener<>();
+            restListener.setStoredFinalStatus(storedFinalStatus);
             EsqlStreamQueryRequest streamRequest = new EsqlStreamQueryRequest(
                 esqlRequest,
                 restListener.resultStreamListener(),
                 request.paramAsBoolean(EsqlQueryResponse.DROP_NULL_COLUMNS_OPTION, false),
-                restListener::setPreHeaderFailureFooter
+                restListener::setPreHeaderFailureFooter,
+                storedFinalStatus
             );
             new RestCancellableNodeClient(client, request.getHttpChannel()).execute(
                 EsqlStreamQueryAction.INSTANCE,
