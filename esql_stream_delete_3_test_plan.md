@@ -23,12 +23,14 @@ All tests are in `DeleteStreamResultsServiceIT`, against the real `.esql-stream-
 | | `testRejectionKeepsItsStatus` | A rejected read reaches the caller with status `429`, not `500` |
 | | `testUnparsableMetadataFailsTheDeleteAndKeepsTheStream` | A stored status this node does not know (a newer node wrote it) fails the delete, and the stream is kept |
 | | `testUnparsableMetadataWhileWaitingFailsTheDelete` | The same while the delete waits for the final status: the listener fails, it does not hang |
+| | `testShardNotStartedYetWhileWaitingIsRetried` | A read of the wait that finds no started shard (the index is being created) is retried, and the delete succeeds |
+| | `testFailureBeforeTheRetryOfTheWaitIsSentFailsTheDelete` | A throw while setting up a retry of the wait reaches the listener, it does not hang |
 | Liveness | `testListenerIsCompletedOnce` | The listener is completed exactly once |
 
 ## Not covered here
 
 - Page failures after the metadata is deleted: `SystemIndexStreamDeleterIT` covers the deleter, and the service passes the failure on.
-- The final row being the last write of the writer (`testFinalRowIsTheLastWrite`, in the writer's tests, see `esql_stream_delete_test_plan.md`).
+- The final row being the last write of the writer (`testFinalRowIsTheLastWrite`, in the writer's tests).
 - Forced delete finding the pages: waits for the deleter's TODO.
 - Ownership, routing and HTTP: later PRs.
 

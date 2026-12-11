@@ -1,6 +1,6 @@
 # Design: delete a stored stream and wait for its final status
 
-Branch `stream-delete-4-delete-stored-streams`, on `main`. This is PRs 3 and 4 of the split in `esql_stream_delete_design.md` (branch `stream-delete-with-task-stream-id`), cut together because the service is about 220 lines and neither half is useful alone. Test plan: `esql_stream_delete_3_test_plan.md`.
+Branch `stream-delete-4-delete-stored-streams`, on `main`. It deletes a stored stream, and waits for the final status of a stream whose stream task it cancelled. They are one change because the service is about 220 lines and neither half is useful alone. Test plan: `esql_stream_delete_3_test_plan.md`.
 
 ## What it does
 
@@ -14,7 +14,7 @@ CancelStreamTaskService.cancel(id)        -> true: a stream task was cancelled a
              some -> SystemIndexStreamDeleter.delete(metadata, forceRunning)
 ```
 
-Nothing calls the service: no action registers it, so this PR changes no behavior. **The caller is not checked.** `CancelStreamTaskService` has the same restriction, and the ownership check comes in front of both in the last PR of the split.
+Nothing calls the service: no action registers it, so this PR changes no behavior. **The caller is not checked.** `CancelStreamTaskService` has the same restriction, and the ownership check comes in front of both in a later PR.
 
 ## The wait for the final status
 
@@ -28,7 +28,7 @@ Nothing calls the service: no action registers it, so this PR changes no behavio
 
 | Question | Decision | Why |
 | :---- | :---- | :---- |
-| `RUNNING` stream, no stream task | `409` unless the caller passes `forceRunning` | The stream task may have ended on its own while its writer still writes, and the final row would bring the metadata back. A retry succeeds once the final status is stored. The caller that knows the node of the stream has left passes `true` (PR 5) |
+| `RUNNING` stream, no stream task | `409` unless the caller passes `forceRunning` | The stream task may have ended on its own while its writer still writes, and the final row would bring the metadata back. A retry succeeds once the final status is stored. The caller that knows the node of the stream has left passes `true` (the transport action) |
 | Page failures after the metadata is gone | Passed on as `500`, as `main`'s deleter does | The retry answers `404`. Acknowledging instead is a change in the deleter's contract, not in this service. Open: see below |
 | Timeout | 30 s, constants of the service | A guess. It is how long a delete hangs when the writer failed |
 | Failures | Passed on and logged at `WARN`, not-found becomes `ResourceNotFoundException(id)` | The async delete turns every failure into `404`, which says the result is gone while it may not be |
@@ -41,7 +41,7 @@ Nothing calls the service: no action registers it, so this PR changes no behavio
 
 ## Not in this PR
 
-The transport action and routing (PR 5), ownership and `RBACEngine` (PR 6), the removal of `StreamResultsIndexService` (it is not on `main`, only on the long branch).
+The transport action and routing, and ownership and `RBACEngine`: later PRs.
 
 ## Open question
 

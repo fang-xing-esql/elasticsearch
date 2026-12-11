@@ -15,17 +15,21 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequest;
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.ActionType;
+import org.elasticsearch.action.NoShardAvailableActionException;
 import org.elasticsearch.action.get.GetResponse;
 import org.elasticsearch.action.get.TransportGetAction;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.support.master.AcknowledgedResponse;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.FilterClient;
+import org.elasticsearch.client.internal.ProjectClient;
+import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
@@ -52,6 +56,7 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
@@ -252,6 +257,54 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
         }));
         assertThat(deleteFailure(service(client(nodeName)), task.streamId(), false), notNullValue());
         assertThat(rawGet(id).isExists(), is(true));
+    }
+
+    public void testShardNotStartedYetWhileWaitingIsRetried() {
+        EsqlStreamQueryRequestTask task = registerStreamTask();
+        String id = storeStream(task, 1, null);
+        task.addListener(
+            () -> threadPool.schedule(
+                () -> { StreamIndexTestUtils.index(client(), metadata(id).canceled(10, 1, 1)); },
+                TimeValue.timeValueMillis(200),
+                threadPool.generic()
+            )
+        );
+        AtomicInteger gets = new AtomicInteger();
+        // The first get is the cancel's read of the status. The second is the first read of the wait: the shard has not started.
+        Client client = new FilterClient(client(nodeName)) {
+            @Override
+            protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
+                ActionType<Response> action,
+                Request request,
+                ActionListener<Response> listener
+            ) {
+                if (action == TransportGetAction.TYPE && gets.incrementAndGet() == 2) {
+                    listener.onFailure(new NoShardAvailableActionException(new ShardId(INDEX, "_na_", 0)));
+                } else {
+                    super.doExecute(action, request, listener);
+                }
+            }
+        };
+        assertThat(delete(service(client), id, false), is(AcknowledgedResponse.TRUE));
+        assertThat(gets.get() > 2, is(true));
+        assertNothingStored(id, 1);
+    }
+
+    public void testFailureBeforeTheRetryOfTheWaitIsSentFailsTheDelete() {
+        EsqlStreamQueryRequestTask task = registerStreamTask();
+        // Nothing is stored, so the wait polls until it gives up, and the second poll is the first one that is a retry.
+        AtomicInteger projectClients = new AtomicInteger();
+        IllegalStateException failure = new IllegalStateException("simulated failure before the read is sent");
+        Client client = new FilterClient(client(nodeName)) {
+            @Override
+            public ProjectClient projectClient(ProjectId projectId) {
+                if (projectClients.incrementAndGet() == 2) {
+                    throw failure;
+                }
+                return super.projectClient(projectId);
+            }
+        };
+        assertThat(deleteFailure(service(client), task.streamId(), false), equalTo(failure));
     }
 
     public void testListenerIsCompletedOnce() throws Exception {
