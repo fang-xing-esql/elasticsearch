@@ -10,13 +10,13 @@ The writer's `onFinished` and the task's hook are tested where the writer and th
 
 | Class | Test | Checks |
 | :---- | :---- | :---- |
-| `SystemIndexStreamIT` | `testOnFinishedCompletesAfterTheFinalStatusIsStored` | For complete, failed and canceled: the listener completes only after the final status is readable on the primary and on the replica (`_only_nodes` read of each copy) |
-| | `testOnFinishedFailsWhenTheWriterFailed` | A failing bulk fails the listener, and a second `onFinished` after completion is called at once |
-| | `testOnFinishedIsNotCompletedBeforeTheFinalStatus` | Pages appended and no `mark...` yet: the listener is not completed |
-| `EsqlStreamCancelIT` | `testTaskHookCompletesAfterCanceledIsStored` | A real `POST /_query/stream` held mid-stream: after the cancel the task's hook completes, and `CANCELED` is stored at that moment |
-| | `testTaskHookCompletesForEveryWayAStreamEnds` | Complete, query failure, cancel, store failure at the limit: the hook completes each time |
-| | `testTaskHookCompletesWhenNothingIsStored` | `store: none`: the hook completes at once, and a cancel does not wait |
-| | `testTaskHookCompletesWhenTheStreamNeverStarts` | The query fails before the first page (the listener's `onFailure` path): the hook completes |
+| `SystemIndexStreamIT` | `testOnFinishedIsCalledWhenTheFinalStatusIsStored` | Complete, failed or canceled (at random): the listener is not done before the mark, and when it is called the final status is stored (read after the acknowledgement, so on every copy). A listener added later is called at once |
+| `EsqlStreamCancelIT` | `testStoredFinalStatusIsCompletedWhenTheFinalStatusIsStored` | A real `POST /_query/stream` with the writer's final bulk held: after the cancel the task has ended and the hook is not done; after the bulk is released the hook completes and `CANCELED` is stored |
+| | `testStoredFinalStatusIsCompletedWhenTheStreamCompletes` | The same for a stream that completes: the hook completes and `COMPLETE` is stored |
+
+Checked with a mutation: completing the hook as soon as the writer is created, instead of from `onFinished`, fails `testStoredFinalStatusIsCompletedWhenTheFinalStatusIsStored`.
+
+Not written yet: a writer that failed fails the listener (needs a failing bulk), `store: none` completes the hook at once, a stream that fails before it starts completes it from `onFailure`, and the store failure at the limit (`UNVERIFIED`, see the design doc).
 
 ## The service
 
@@ -35,16 +35,16 @@ All tests are in `DeleteStreamResultsServiceIT`, against the real `.esql-stream-
 | | `testStreamThatAnotherDeleteRemovedWhileWaitingIsAcknowledged` | The metadata is gone when the service reads it after the hook: acknowledged |
 | | `testFailedWriterDeletesWithForce` | The hook fails and the status is still `RUNNING`: a `WARN`, and the metadata is deleted with `force` |
 | | `testWaitGivesUpAndDeletesWhenTheHookIsNeverCompleted` | After the timeout the delete logs a `WARN` and deletes with `force`. The pages stay, see the known limits |
-| | `testNoPollingOfTheIndexWhileWaiting` | While the hook is not completed the service sends no get to the index (the `FilterClient` counts gets) |
+| | `testTheIndexIsNotReadWhileWaiting` | The writer takes a second; the service sends exactly two gets, the cancel's read of the status and the read after the hook (a poll every 100 ms would send about ten) |
 | Failures | `testFailedReadIsPassedOnAndNothingIsDeleted` | A failing read is passed on unchanged, nothing is deleted, a retry works |
 | | `testStreamTaskIsNotCancelledWhenTheStatusCannotBeRead` | The stream task is left running when its status cannot be read |
 | | `testRejectionKeepsItsStatus` | A rejected read reaches the caller with status `429`, not `500` |
 | | `testUnparsableMetadataFailsTheDeleteAndKeepsTheStream` | A stored status this node does not know (a newer node wrote it) fails the delete, and the stream is kept |
-| | `testUnparsableMetadataAfterTheHookFailsTheDelete` | The same for the one read after the hook: the listener fails, it does not hang |
-| | `testFailureOfTheReadAfterTheHookFailsTheDelete` | A failing read after the hook is passed on |
+| | `testUnparsableMetadataAfterTheWriterFinishedFailsTheDelete` | The same for the one read after the hook: the listener fails, it does not hang |
+| | `testFailedReadAfterTheWriterFinishedFailsTheDelete` | A failing read after the hook is passed on |
 | Liveness | `testListenerIsCompletedOnce` | The listener is completed exactly once |
 
-Tests that go with the polling (`testShardNotStartedYetWhileWaitingIsRetried`, `testFailureBeforeTheRetryOfTheWaitIsSentFailsTheDelete`) are removed: the code they test is gone.
+The two tests of the polling retries are gone with the code they tested.
 
 ## Not covered here
 

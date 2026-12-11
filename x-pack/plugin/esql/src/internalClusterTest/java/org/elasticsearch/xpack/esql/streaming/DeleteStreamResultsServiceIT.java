@@ -15,21 +15,17 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequest;
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.ActionType;
-import org.elasticsearch.action.NoShardAvailableActionException;
 import org.elasticsearch.action.get.GetResponse;
 import org.elasticsearch.action.get.TransportGetAction;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.support.master.AcknowledgedResponse;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.FilterClient;
-import org.elasticsearch.client.internal.ProjectClient;
-import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.TimeValue;
-import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
@@ -56,7 +52,6 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
-import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
@@ -141,20 +136,19 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
         // The writer stores the final status a moment after the stream task has ended, as the POST's writer does. It is not always
         // CANCELED: the stream may have completed or failed before the cancel reached it.
         Final finalStatus = randomFrom(Final.values());
-        AtomicBoolean finalStatusWriteStarted = new AtomicBoolean();
-        task.addListener(() -> threadPool.schedule(() -> {
-            // Set before the write: the delete may see the status on the primary before the write has returned.
-            finalStatusWriteStarted.set(true);
+        AtomicBoolean finalStatusStored = new AtomicBoolean();
+        writerFinishesAfterCancel(task, () -> {
             StreamMetadata started = metadata(id);
             StreamIndexTestUtils.index(client(), switch (finalStatus) {
                 case COMPLETE -> started.complete(false, 10, 2, 2);
                 case FAILED -> started.failed(10, 2, 2, new RuntimeException("test"));
                 case CANCELED -> started.canceled(10, 2, 2);
             });
-        }, TimeValue.timeValueMillis(200), threadPool.generic()));
+            finalStatusStored.set(true);
+        });
 
         assertThat(delete(service(client(nodeName)), id, false), is(AcknowledgedResponse.TRUE));
-        assertThat("the delete waited for the final status", finalStatusWriteStarted.get(), is(true));
+        assertThat("the delete waited for the final status", finalStatusStored.get(), is(true));
         assertThat(task.isCancelled(), is(true));
         assertNothingStored(id, 2);
     }
@@ -162,17 +156,17 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
     public void testStreamTaskWhoseMetadataIsNotStoredYetIsCancelledAndWhatTheWriterStoresIsDeleted() {
         EsqlStreamQueryRequestTask task = registerStreamTask();
         String id = task.streamId().encoded();
-        task.addListener(() -> threadPool.schedule(() -> {
+        writerFinishesAfterCancel(task, () -> {
             StreamIndexTestUtils.index(client(), started(task.streamId()));
             StreamIndexTestUtils.indexPage(client(), id, 0);
             StreamIndexTestUtils.index(client(), metadata(id).canceled(10, 1, 1));
-        }, TimeValue.timeValueMillis(200), threadPool.generic()));
+        });
 
         assertThat(delete(service(client(nodeName)), id, false), is(AcknowledgedResponse.TRUE));
         assertNothingStored(id, 1);
     }
 
-    public void testWaitGivesUpAndDeletesWhenThereIsNoFinalStatus() {
+    public void testWaitGivesUpAndDeletesWhenTheHookIsNeverCompleted() {
         EsqlStreamQueryRequestTask task = registerStreamTask();
         String id = storeStream(task, 2, null);
         try (var mockLog = MockLog.capture(DeleteStreamResultsService.class)) {
@@ -181,7 +175,7 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
                     "timeout",
                     DeleteStreamResultsService.class.getCanonicalName(),
                     Level.WARN,
-                    "*has no final status*"
+                    "*was not finished by its writer*"
                 )
             );
             assertThat(delete(service(client(nodeName), SHORT_WAIT), id, false), is(AcknowledgedResponse.TRUE));
@@ -193,23 +187,65 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
         assertNothingStored(id, 0);
     }
 
+    public void testFailedWriterDeletesWithForce() {
+        EsqlStreamQueryRequestTask task = registerStreamTask();
+        String id = storeStream(task, 2, null);
+        // The writer failed: it dropped its final status and completed the hook. The stored status is still RUNNING.
+        writerFinishesAfterCancel(task, () -> {});
+        try (var mockLog = MockLog.capture(DeleteStreamResultsService.class)) {
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "no final status",
+                    DeleteStreamResultsService.class.getCanonicalName(),
+                    Level.WARN,
+                    "*has no final status after its writer finished*"
+                )
+            );
+            assertThat(delete(service(client(nodeName)), id, false), is(AcknowledgedResponse.TRUE));
+            mockLog.assertAllExpectationsMatched();
+        }
+        assertNothingStored(id, 0);
+    }
+
     public void testNothingStoredAfterTheCancelIsAcknowledged() {
         EsqlStreamQueryRequestTask task = registerStreamTask();
-        assertThat(delete(service(client(nodeName), SHORT_WAIT), task.streamId().encoded(), false), is(AcknowledgedResponse.TRUE));
+        writerFinishesAfterCancel(task, () -> {});
+        assertThat(delete(service(client(nodeName)), task.streamId().encoded(), false), is(AcknowledgedResponse.TRUE));
         assertThat(task.isCancelled(), is(true));
     }
 
     public void testStreamThatAnotherDeleteRemovedWhileWaitingIsAcknowledged() {
         EsqlStreamQueryRequestTask task = registerStreamTask();
         String id = storeStream(task, 0, null);
-        task.addListener(
-            () -> threadPool.schedule(
-                () -> StreamIndexTestUtils.removeMetadata(client(), id),
-                TimeValue.timeValueMillis(200),
-                threadPool.generic()
-            )
-        );
+        writerFinishesAfterCancel(task, () -> StreamIndexTestUtils.removeMetadata(client(), id));
         assertThat(delete(service(client(nodeName)), id, false), is(AcknowledgedResponse.TRUE));
+    }
+
+    public void testTheIndexIsNotReadWhileWaiting() {
+        EsqlStreamQueryRequestTask task = registerStreamTask();
+        String id = storeStream(task, 1, null);
+        AtomicInteger gets = new AtomicInteger();
+        Client counting = new FilterClient(client(nodeName)) {
+            @Override
+            protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
+                ActionType<Response> action,
+                Request request,
+                ActionListener<Response> listener
+            ) {
+                if (action == TransportGetAction.TYPE) {
+                    gets.incrementAndGet();
+                }
+                super.doExecute(action, request, listener);
+            }
+        };
+        // The writer takes a second: a poll every 100 ms would read the index about ten times meanwhile.
+        task.addListener(() -> threadPool.schedule(() -> {
+            StreamIndexTestUtils.index(client(), metadata(id).canceled(10, 1, 1));
+            task.storedFinalStatus().onResponse(null);
+        }, TimeValue.timeValueSeconds(1), threadPool.generic()));
+        assertThat(delete(service(counting), id, false), is(AcknowledgedResponse.TRUE));
+        // One read of the status before the cancel, one after the writer finished.
+        assertThat(gets.get(), is(2));
     }
 
     // ---- failures ----
@@ -251,33 +287,27 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
         assertThat(rawGet(id).isExists(), is(true));
     }
 
-    public void testUnparsableMetadataWhileWaitingFailsTheDelete() throws IOException {
+    public void testUnparsableMetadataAfterTheWriterFinishedFailsTheDelete() {
         EsqlStreamQueryRequestTask task = registerStreamTask();
         String id = storeStream(task, 1, null);
         // The stream task is cancelled while the status is still readable, then the writer stores a status this node does not know.
-        task.addListener(() -> threadPool.generic().execute(() -> {
+        writerFinishesAfterCancel(task, () -> {
             try {
                 storeUnknownStatus(id);
             } catch (IOException e) {
                 throw new UncheckedIOException(e);
             }
-        }));
+        });
         assertThat(deleteFailure(service(client(nodeName)), task.streamId(), false), notNullValue());
         assertThat(rawGet(id).isExists(), is(true));
     }
 
-    public void testShardNotStartedYetWhileWaitingIsRetried() {
+    public void testFailedReadAfterTheWriterFinishedFailsTheDelete() {
         EsqlStreamQueryRequestTask task = registerStreamTask();
         String id = storeStream(task, 1, null);
-        task.addListener(
-            () -> threadPool.schedule(
-                () -> { StreamIndexTestUtils.index(client(), metadata(id).canceled(10, 1, 1)); },
-                TimeValue.timeValueMillis(200),
-                threadPool.generic()
-            )
-        );
         AtomicInteger gets = new AtomicInteger();
-        // The first get is the cancel's read of the status. The second is the first read of the wait: the shard has not started.
+        IllegalStateException failure = new IllegalStateException("simulated failure of the read after the writer finished");
+        // The first get is the cancel's read of the status, the second is the one after the writer finished.
         Client client = new FilterClient(client(nodeName)) {
             @Override
             protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
@@ -286,32 +316,15 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
                 ActionListener<Response> listener
             ) {
                 if (action == TransportGetAction.TYPE && gets.incrementAndGet() == 2) {
-                    listener.onFailure(new NoShardAvailableActionException(new ShardId(INDEX, "_na_", 0)));
+                    listener.onFailure(failure);
                 } else {
                     super.doExecute(action, request, listener);
                 }
             }
         };
-        assertThat(delete(service(client), id, false), is(AcknowledgedResponse.TRUE));
-        assertThat(gets.get() > 2, is(true));
-        assertNothingStored(id, 1);
-    }
-
-    public void testFailureBeforeTheRetryOfTheWaitIsSentFailsTheDelete() {
-        EsqlStreamQueryRequestTask task = registerStreamTask();
-        // Nothing is stored, so the wait polls until it gives up, and the second poll is the first one that is a retry.
-        AtomicInteger projectClients = new AtomicInteger();
-        IllegalStateException failure = new IllegalStateException("simulated failure before the read is sent");
-        Client client = new FilterClient(client(nodeName)) {
-            @Override
-            public ProjectClient projectClient(ProjectId projectId) {
-                if (projectClients.incrementAndGet() == 2) {
-                    throw failure;
-                }
-                return super.projectClient(projectId);
-            }
-        };
+        writerFinishesAfterCancel(task, () -> {});
         assertThat(deleteFailure(service(client), task.streamId(), false), equalTo(failure));
+        assertThat(StreamIndexTestUtils.metadata(client(), id) == null, is(false));
     }
 
     public void testListenerIsCompletedOnce() throws Exception {
@@ -340,6 +353,17 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
 
     private GetResponse rawGet(String id) {
         return client().prepareGet(EsqlStreamResultsIndexDescriptor.INDEX, id).setRouting(id).get();
+    }
+
+    /**
+     * What the POST's writer does after the stream task has ended: a moment later it stores what it has, and when that is acknowledged
+     * the hook of the task is completed. {@code stores} runs on another thread.
+     */
+    private void writerFinishesAfterCancel(EsqlStreamQueryRequestTask task, Runnable stores) {
+        task.addListener(() -> threadPool.schedule(() -> {
+            stores.run();
+            task.storedFinalStatus().onResponse(null);
+        }, TimeValue.timeValueMillis(200), threadPool.generic()));
     }
 
     private StreamId streamId() {
@@ -415,11 +439,11 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
         ProjectResolver projectResolver = internalCluster().getInstance(ProjectResolver.class, nodeName);
         return new DeleteStreamResultsService(
             new CancelStreamTaskService(taskManager, client, projectResolver),
+            taskManager,
             client,
             projectResolver,
             threadPool,
-            finalStatusTimeout,
-            TimeValue.timeValueMillis(20)
+            finalStatusTimeout
         );
     }
 

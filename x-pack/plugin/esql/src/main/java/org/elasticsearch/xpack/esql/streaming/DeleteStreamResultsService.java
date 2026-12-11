@@ -10,8 +10,7 @@ package org.elasticsearch.xpack.esql.streaming;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.action.ActionListener;
-import org.elasticsearch.action.ActionRunnable;
-import org.elasticsearch.action.NoShardAvailableActionException;
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.action.support.master.AcknowledgedResponse;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.project.ProjectResolver;
@@ -20,7 +19,9 @@ import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.rest.RestStatus;
+import org.elasticsearch.tasks.TaskManager;
 import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.xpack.esql.action.EsqlStreamQueryRequestTask;
 
 import java.util.Objects;
 
@@ -48,42 +49,40 @@ public class DeleteStreamResultsService {
     /** How long a delete waits for the final status of a stream whose stream task it cancelled. */
     static final TimeValue FINAL_STATUS_TIMEOUT = TimeValue.timeValueSeconds(30);
 
-    /** How long a delete waits between two reads of the status. */
-    static final TimeValue FINAL_STATUS_POLL_INTERVAL = TimeValue.timeValueMillis(100);
-
     private final CancelStreamTaskService cancelService;
+    private final TaskManager taskManager;
     private final Client client;
     private final ProjectResolver projectResolver;
     private final ThreadPool threadPool;
     private final TimeValue finalStatusTimeout;
-    private final TimeValue finalStatusPollInterval;
 
     /**
      * @param client the client of the node. The stored stream is read and deleted with it, in the project of the request
      */
     public DeleteStreamResultsService(
         CancelStreamTaskService cancelService,
+        TaskManager taskManager,
         Client client,
         ProjectResolver projectResolver,
         ThreadPool threadPool
     ) {
-        this(cancelService, client, projectResolver, threadPool, FINAL_STATUS_TIMEOUT, FINAL_STATUS_POLL_INTERVAL);
+        this(cancelService, taskManager, client, projectResolver, threadPool, FINAL_STATUS_TIMEOUT);
     }
 
     DeleteStreamResultsService(
         CancelStreamTaskService cancelService,
+        TaskManager taskManager,
         Client client,
         ProjectResolver projectResolver,
         ThreadPool threadPool,
-        TimeValue finalStatusTimeout,
-        TimeValue finalStatusPollInterval
+        TimeValue finalStatusTimeout
     ) {
         this.cancelService = Objects.requireNonNull(cancelService);
+        this.taskManager = Objects.requireNonNull(taskManager);
         this.client = Objects.requireNonNull(client);
         this.projectResolver = Objects.requireNonNull(projectResolver);
         this.threadPool = Objects.requireNonNull(threadPool);
         this.finalStatusTimeout = finalStatusTimeout;
-        this.finalStatusPollInterval = finalStatusPollInterval;
     }
 
     /**
@@ -98,9 +97,13 @@ public class DeleteStreamResultsService {
     public void deleteStream(StreamId streamId, boolean forceRunning, ActionListener<AcknowledgedResponse> listener) {
         final String id = streamId.encoded();
         final ActionListener<AcknowledgedResponse> answer = listener.delegateResponse((l, e) -> l.onFailure(asFailure(id, e)));
+        // Read before the cancel: the task leaves the task manager when it ends.
+        final EsqlStreamQueryRequestTask task = taskManager.getTask(streamId.taskId().getId()) instanceof EsqlStreamQueryRequestTask t
+            && t.streamId().equals(streamId) ? t : null;
         cancelService.cancel(streamId, answer.delegateFailureAndWrap((l, cancelled) -> {
             if (cancelled) {
-                waitForFinalStatus(id, false, threadPool.relativeTimeInMillis() + finalStatusTimeout.millis(), l);
+                assert task != null : "a stream task was cancelled, so it was registered";
+                waitForFinalStatus(id, task, l);
             } else {
                 deleteStored(id, forceRunning, l);
             }
@@ -119,63 +122,45 @@ public class DeleteStreamResultsService {
     }
 
     /**
-     * Deletes the stream once it has its final status, after its stream task was cancelled.
+     * Deletes the stream once its writer has finished, after its stream task was cancelled.
      * <p>
-     * The cancel ends the task. The writer is not part of it: when it learns that the stream task was cancelled it indexes the final
-     * status, and that write may still be on its way. It would bring the metadata of a deleted stream back. The final status is the
-     * last thing the writer indexes, so once it is stored nothing more is coming.
+     * The cancel ends the stream task. The writer is not part of it: when it learns that the stream task was cancelled it indexes the
+     * final status, and that write may still be on its way. It would bring the metadata of a deleted stream back. The task completes
+     * {@link EsqlStreamQueryRequestTask#storedFinalStatus()} when nothing more will be written, so this waits for that and reads the
+     * stored status once.
      * <p>
-     * The wait has an end, because a writer that failed never stores a final status: after the timeout the stream is deleted anyway.
-     *
-     * @param metadataSeen   whether this wait has read the metadata before. The index was not read before the cancel finished, so the
-     *                       wait finds out whether anything is stored. If it has seen the metadata and it is gone now, another delete
-     *                       removed the stream. If it has not, the writer may still store it, and the delete waits for that too
-     * @param deadlineMillis when to stop waiting, in the relative time of the thread pool
+     * The wait has an end, because a stream that ends without its writer being marked never completes it: after the timeout the stream
+     * is deleted anyway.
      */
-    private void waitForFinalStatus(String id, boolean metadataSeen, long deadlineMillis, ActionListener<AcknowledgedResponse> listener) {
-        final boolean timedOut = threadPool.relativeTimeInMillis() >= deadlineMillis;
-        getMetadata(id, ActionListener.wrap(metadata -> {
-            if (metadata == null && (metadataSeen || timedOut)) {
-                // Another delete removed the stream, or the writer stored nothing. The stream task was cancelled, as the caller asked.
-                listener.onResponse(AcknowledgedResponse.TRUE);
-            } else if (metadata == null) {
-                waitForFinalStatusLater(id, false, deadlineMillis, listener);
-            } else if (metadata.status() != StreamMetadata.Status.RUNNING) {
-                deleteDocuments(metadata, false, true, listener);
-            } else if (timedOut) {
-                logger.warn(
-                    "stream [{}] has no final status [{}] after its stream task was cancelled, deleting it anyway",
-                    id,
-                    finalStatusTimeout
-                );
-                deleteDocuments(metadata, true, true, listener);
-            } else {
-                waitForFinalStatusLater(id, true, deadlineMillis, listener);
-            }
-        }, e -> {
-            if (metadataSeen == false && ExceptionsHelper.unwrapCause(e) instanceof NoShardAvailableActionException && timedOut == false) {
-                // The first stream of a cluster creates the index, and the writer may be doing that right now. Until its shard has
-                // started the index cannot be read, which is not a failure of the delete.
-                waitForFinalStatusLater(id, false, deadlineMillis, listener);
-            } else {
-                listener.onFailure(e);
-            }
+    private void waitForFinalStatus(String id, EsqlStreamQueryRequestTask task, ActionListener<AcknowledgedResponse> listener) {
+        final SubscribableListener<Void> finished = new SubscribableListener<>();
+        task.storedFinalStatus().addListener(finished);
+        finished.addTimeout(finalStatusTimeout, threadPool, threadPool.generic());
+        finished.addListener(ActionListener.wrap(ignored -> deleteAfterFinished(id, false, listener), e -> {
+            logger.warn(
+                "stream [{}] was not finished by its writer [{}] after its stream task was cancelled, deleting it anyway",
+                id,
+                finalStatusTimeout
+            );
+            deleteAfterFinished(id, true, listener);
         }));
     }
 
-    private void waitForFinalStatusLater(
-        String id,
-        boolean metadataSeen,
-        long deadlineMillis,
-        ActionListener<AcknowledgedResponse> listener
-    ) {
-        threadPool.schedule(
-            // Unlike the first call, which runs inside the callback of the cancel, this one has nothing that completes the listener if
-            // it throws before the read is sent.
-            ActionRunnable.wrap(listener, l -> waitForFinalStatus(id, metadataSeen, deadlineMillis, l)),
-            finalStatusPollInterval,
-            threadPool.generic()
-        );
+    /** Reads the stored stream once, now that nothing more is coming, and deletes it. */
+    private void deleteAfterFinished(String id, boolean timedOut, ActionListener<AcknowledgedResponse> listener) {
+        getMetadata(id, listener.delegateFailureAndWrap((l, metadata) -> {
+            if (metadata == null) {
+                // Another delete removed the stream, or nothing was stored. The stream task was cancelled, as the caller asked.
+                l.onResponse(AcknowledgedResponse.TRUE);
+                return;
+            }
+            final boolean running = metadata.status() == StreamMetadata.Status.RUNNING;
+            if (running && timedOut == false) {
+                // The writer finished and the status is not final: it failed, and its final status was dropped.
+                logger.warn("stream [{}] has no final status after its writer finished, deleting it anyway", id);
+            }
+            deleteDocuments(metadata, running, true, l);
+        }));
     }
 
     /**

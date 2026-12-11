@@ -59,7 +59,7 @@ No poll loop, poll interval, or `metadataSeen` flag. No retry for a read that fi
 
 - **Forced delete of a stream with no final status leaves its pages.** The page count is stored with the final status, so without it the deleter has no pages to delete (its own TODO). This is the timeout and writer-failed case, and the node-gone case.
 - **A stream task that ended by itself may still be writing**, and a delete in that window answers `409`, which is the point of `forceRunning=false`. The hook does not help: no cancel happened, so the service does not wait for it. Not reproduced.
-- **A path of the response listener that ends a stream without terminating its writer** makes the delete wait for the timeout. Each way a stream ends (complete, fail, cancel, store failure at the limit, never started) is covered by a test.
+- **A path of the response listener that ends a stream without terminating its writer** makes the delete wait for the timeout. Complete and cancel are tested against a real POST; fail, `store: none`, never started and the store failure at the limit are not yet (the last one is `UNVERIFIED`: the listener cancels its subscription there and calls no `mark...`, but the writer has failed, and `reportFailure` completes the writer's listener with the failure, which completes the hook).
 
 ## Risk of the hook
 
