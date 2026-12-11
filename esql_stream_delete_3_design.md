@@ -1,6 +1,6 @@
 # Design: delete a stored stream and wait for its final status
 
-Branch `stream-delete-4-delete-stored-streams`, on `main`. It deletes a stored stream, and waits for the final status of a stream whose stream task it cancelled. They are one change because the service is about 220 lines and neither half is useful alone. Test plan: `esql_stream_delete_3_test_plan.md`.
+Branch `stream-delete-4-delete-stored-streams`, on `main`. It deletes a stored stream. If the stream still has a running stream task, it cancels the task first, then waits until the stored status is no longer `RUNNING` (the writer stores `CANCELED` a moment after the task ends), and only then deletes. The cancel and the delete are one change because the service is about 220 lines and neither half is useful alone. Test plan: `esql_stream_delete_3_test_plan.md`.
 
 ## What it does
 
