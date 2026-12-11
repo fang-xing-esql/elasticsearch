@@ -1,6 +1,6 @@
 # Design: delete a stored stream and wait for its final status
 
-Branch `stream-delete-3-stored-stream-and-final-status`, on `main`. This is PRs 3 and 4 of the split in `esql_stream_delete_design.md` (branch `stream-delete-with-task-stream-id`), cut together because the service is about 220 lines and neither half is useful alone. Test plan: `esql_stream_delete_3_test_plan.md`.
+Branch `stream-delete-4-delete-stored-streams`, on `main`. This is PRs 3 and 4 of the split in `esql_stream_delete_design.md` (branch `stream-delete-with-task-stream-id`), cut together because the service is about 220 lines and neither half is useful alone. Test plan: `esql_stream_delete_3_test_plan.md`.
 
 ## What it does
 

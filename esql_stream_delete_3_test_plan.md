@@ -1,6 +1,6 @@
 # Test plan: delete a stored stream and wait for its final status
 
-Design: `esql_stream_delete_3_design.md`. Branch `stream-delete-3-stored-stream-and-final-status`.
+Design: `esql_stream_delete_3_design.md`. Branch `stream-delete-4-delete-stored-streams`.
 
 `main` already tests the pieces: `CancelStreamTaskServiceTests` and `CancelStreamTaskServiceIT` (which task is cancelled, status reads), `SystemIndexStreamDeleterIT` (both delete steps, batching, `RUNNING` rejected unless forced, page and bulk failures) and `EsqlStreamCancelIT` (the writer stores `CANCELED` after the task ended). This tests how the service puts them together.
 
@@ -20,6 +20,9 @@ All tests are in `DeleteStreamResultsServiceIT`, against the real `.esql-stream-
 | | `testStreamThatAnotherDeleteRemovedWhileWaitingIsAcknowledged` | The metadata disappears while the delete waits: acknowledged |
 | Failures | `testFailedReadIsPassedOnAndNothingIsDeleted` | A failing read is passed on unchanged, nothing is deleted, a retry works |
 | | `testStreamTaskIsNotCancelledWhenTheStatusCannotBeRead` | The stream task is left running when its status cannot be read |
+| | `testRejectionKeepsItsStatus` | A rejected read reaches the caller with status `429`, not `500` |
+| | `testUnparsableMetadataFailsTheDeleteAndKeepsTheStream` | A stored status this node does not know (a newer node wrote it) fails the delete, and the stream is kept |
+| | `testUnparsableMetadataWhileWaitingFailsTheDelete` | The same while the delete waits for the final status: the listener fails, it does not hang |
 | Liveness | `testListenerIsCompletedOnce` | The listener is completed exactly once |
 
 ## Not covered here

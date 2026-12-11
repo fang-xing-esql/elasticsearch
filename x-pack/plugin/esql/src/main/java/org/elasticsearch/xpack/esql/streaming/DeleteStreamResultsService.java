@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.streaming;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.ActionRunnable;
 import org.elasticsearch.action.NoShardAvailableActionException;
 import org.elasticsearch.action.support.master.AcknowledgedResponse;
 import org.elasticsearch.client.internal.Client;
@@ -169,7 +170,9 @@ public class DeleteStreamResultsService {
         ActionListener<AcknowledgedResponse> listener
     ) {
         threadPool.schedule(
-            () -> waitForFinalStatus(id, metadataSeen, deadlineMillis, listener),
+            // Unlike the first call, which runs inside the callback of the cancel, this one has nothing that completes the listener if
+            // it throws before the read is sent.
+            ActionRunnable.wrap(listener, l -> waitForFinalStatus(id, metadataSeen, deadlineMillis, l)),
             finalStatusPollInterval,
             threadPool.generic()
         );

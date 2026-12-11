@@ -9,17 +9,22 @@ package org.elasticsearch.xpack.esql.streaming;
 
 import org.apache.logging.log4j.Level;
 import org.elasticsearch.ElasticsearchStatusException;
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequest;
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.ActionType;
+import org.elasticsearch.action.get.GetResponse;
 import org.elasticsearch.action.get.TransportGetAction;
+import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.support.master.AcknowledgedResponse;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.FilterClient;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
+import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.tasks.CancellableTask;
@@ -37,6 +42,8 @@ import org.elasticsearch.xpack.esql.action.EsqlStreamQueryRequestTask;
 import org.junit.After;
 import org.junit.Before;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
@@ -48,6 +55,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 
 /**
@@ -126,14 +134,15 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
         EsqlStreamQueryRequestTask task = registerStreamTask();
         String id = storeStream(task, 2, null);
         // The writer stores the final status a moment after the stream task has ended, as the POST's writer does.
-        AtomicBoolean finalStatusStored = new AtomicBoolean();
+        AtomicBoolean finalStatusWriteStarted = new AtomicBoolean();
         task.addListener(() -> threadPool.schedule(() -> {
+            // Set before the write: the delete may see the status on the primary before the write has returned.
+            finalStatusWriteStarted.set(true);
             StreamIndexTestUtils.index(client(), metadata(id).canceled(10, 2, 2));
-            finalStatusStored.set(true);
         }, TimeValue.timeValueMillis(200), threadPool.generic()));
 
         assertThat(delete(service(client(nodeName)), id, false), is(AcknowledgedResponse.TRUE));
-        assertThat("the delete waited for the final status", finalStatusStored.get(), is(true));
+        assertThat("the delete waited for the final status", finalStatusWriteStarted.get(), is(true));
         assertThat(task.isCancelled(), is(true));
         assertNothingStored(id, 2);
     }
@@ -213,6 +222,38 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
         assertThat(StreamIndexTestUtils.metadata(client(), id) == null, is(false));
     }
 
+    public void testRejectionKeepsItsStatus() {
+        String id = storeStream(1, Final.COMPLETE);
+        Exception e = deleteFailure(
+            service(failingGets(new EsRejectedExecutionException("simulated rejection"))),
+            StreamId.decode(id),
+            false
+        );
+        assertThat(ExceptionsHelper.status(e), is(RestStatus.TOO_MANY_REQUESTS));
+    }
+
+    public void testUnparsableMetadataFailsTheDeleteAndKeepsTheStream() throws IOException {
+        String id = storeStream(1, Final.COMPLETE);
+        storeUnknownStatus(id);
+        assertThat(deleteFailure(service(client(nodeName)), StreamId.decode(id), false), notNullValue());
+        assertThat(rawGet(id).isExists(), is(true));
+    }
+
+    public void testUnparsableMetadataWhileWaitingFailsTheDelete() throws IOException {
+        EsqlStreamQueryRequestTask task = registerStreamTask();
+        String id = storeStream(task, 1, null);
+        // The stream task is cancelled while the status is still readable, then the writer stores a status this node does not know.
+        task.addListener(() -> threadPool.generic().execute(() -> {
+            try {
+                storeUnknownStatus(id);
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+        }));
+        assertThat(deleteFailure(service(client(nodeName)), task.streamId(), false), notNullValue());
+        assertThat(rawGet(id).isExists(), is(true));
+    }
+
     public void testListenerIsCompletedOnce() throws Exception {
         String id = storeStream(2, Final.COMPLETE);
         AtomicInteger completions = new AtomicInteger();
@@ -227,6 +268,18 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
         COMPLETE,
         FAILED,
         CANCELED
+    }
+
+    /** Replaces the status of a stored stream with one that a newer node could write. */
+    private void storeUnknownStatus(String id) throws IOException {
+        IndexRequest request = StreamMetadataDocument.indexRequest(metadata(id));
+        Map<String, Object> source = XContentHelper.convertToMap(request.source(), false, request.getContentType()).v2();
+        source.put(EsqlStreamResultsIndexDescriptor.STREAM_STATUS, "FROM_A_NEWER_NODE");
+        client().index(request.source(source)).actionGet();
+    }
+
+    private GetResponse rawGet(String id) {
+        return client().prepareGet(EsqlStreamResultsIndexDescriptor.INDEX, id).setRouting(id).get();
     }
 
     private StreamId streamId() {
