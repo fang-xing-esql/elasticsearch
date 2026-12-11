@@ -138,12 +138,19 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
     public void testStreamTaskIsCancelledAndTheFinalStatusIsWaitedFor() {
         EsqlStreamQueryRequestTask task = registerStreamTask();
         String id = storeStream(task, 2, null);
-        // The writer stores the final status a moment after the stream task has ended, as the POST's writer does.
+        // The writer stores the final status a moment after the stream task has ended, as the POST's writer does. It is not always
+        // CANCELED: the stream may have completed or failed before the cancel reached it.
+        Final finalStatus = randomFrom(Final.values());
         AtomicBoolean finalStatusWriteStarted = new AtomicBoolean();
         task.addListener(() -> threadPool.schedule(() -> {
             // Set before the write: the delete may see the status on the primary before the write has returned.
             finalStatusWriteStarted.set(true);
-            StreamIndexTestUtils.index(client(), metadata(id).canceled(10, 2, 2));
+            StreamMetadata started = metadata(id);
+            StreamIndexTestUtils.index(client(), switch (finalStatus) {
+                case COMPLETE -> started.complete(false, 10, 2, 2);
+                case FAILED -> started.failed(10, 2, 2, new RuntimeException("test"));
+                case CANCELED -> started.canceled(10, 2, 2);
+            });
         }, TimeValue.timeValueMillis(200), threadPool.generic()));
 
         assertThat(delete(service(client(nodeName)), id, false), is(AcknowledgedResponse.TRUE));

@@ -13,7 +13,7 @@ All tests are in `DeleteStreamResultsServiceIT`, against the real `.esql-stream-
 | No stream task | `testStoredStreamIsDeletedWithItsPages` | Completed, failed or cancelled: metadata and pages are gone |
 | | `testExpiredStreamIsDeleted` | Expiry is not checked |
 | | `testRunningStreamWithoutStreamTaskIsAConflictUnlessForced` | `409` and nothing deleted; with `forceRunning` the metadata is deleted |
-| Stream task | `testStreamTaskIsCancelledAndTheFinalStatusIsWaitedFor` | The final status is stored after the task ended; the delete returns only after it, and nothing comes back |
+| Stream task | `testStreamTaskIsCancelledAndTheFinalStatusIsWaitedFor` | The final status (complete, failed or cancelled, at random) is stored after the task ended; the delete returns only after the write has started, deletes the pages too, and nothing comes back |
 | | `testStreamTaskWhoseMetadataIsNotStoredYetIsCancelledAndWhatTheWriterStoresIsDeleted` | The writer stores metadata, a page and the final status after the cancel; all of it is deleted |
 | | `testWaitGivesUpAndDeletesWhenThereIsNoFinalStatus` | After the timeout the delete logs a `WARN` and deletes. The pages stay, see the known limits |
 | | `testNothingStoredAfterTheCancelIsAcknowledged` | A stream task and no stored stream: acknowledged |
