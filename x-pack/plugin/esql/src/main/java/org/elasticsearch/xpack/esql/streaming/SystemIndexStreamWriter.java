@@ -195,10 +195,9 @@ public class SystemIndexStreamWriter {
     }
 
     /**
-     * Calls the listener when nothing more will be written. That is when the final status row was acknowledged by the bulk that
-     * carried it, which is after every copy of the shard has it. The listener fails when the writer failed: it dropped the rows it had
-     * not sent, which includes the final status, so the stored status may still be {@code RUNNING}. A listener added after that is
-     * called at once. A writer that is never marked complete, failed or canceled, and did not fail, never calls it.
+     * Calls the listener when nothing more will be written: the bulk with the final status was acknowledged, so every copy of the shard
+     * has it. It fails when the writer failed, because the final status may have been dropped with the unsent rows. A listener added
+     * after that is called at once. A writer that was never terminated and did not fail never calls it.
      */
     public void onFinished(ActionListener<Void> listener) {
         finished.addListener(listener);
@@ -222,7 +221,7 @@ public class SystemIndexStreamWriter {
     private void reportFailure() {
         Exception failure = writer.failure();
         if (failure != null && failureReported.compareAndSet(false, true)) {
-            // A failed writer is not going to store a final status, also when nobody marked the stream.
+            // A failed writer stores no final status, whether or not the stream was terminated.
             finished.onFailure(failure);
             onFailure.accept(failure);
         }

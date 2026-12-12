@@ -21,8 +21,7 @@ import java.util.Map;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
 
 /**
- * What the tests of the stream delete do to the stream system index directly: they store the documents of a stream, as the writer
- * of the stream POST does, and look at what a delete left.
+ * Stores the documents of a stream the way the writer of the stream POST does, and reads back what a delete left.
  */
 public final class StreamIndexTestUtils {
 

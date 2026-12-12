@@ -61,8 +61,8 @@ public class EsqlStreamQueryRequestTask extends CancellableTask {
     }
 
     /**
-     * @param storedFinalStatus see {@link #storedFinalStatus()}. The response listener of the stream completes it, so it is made where
-     *                          both are known: by the code that creates the request
+     * @param storedFinalStatus see {@link #storedFinalStatus()}. It is made by the code that creates the request, because the response
+     *                          listener, which completes it, needs it too
      */
     public EsqlStreamQueryRequestTask(
         String query,
@@ -82,13 +82,11 @@ public class EsqlStreamQueryRequestTask extends CancellableTask {
     }
 
     /**
-     * Completes when nothing more will be stored for this stream: the writer has stored the final status of the stream and it was
-     * acknowledged, or it failed and the stored status may still be {@code RUNNING}, or the stream stores nothing or never started.
+     * Completes when nothing more will be stored for this stream: its final status was stored and acknowledged, or its writer failed (the
+     * stored status may still be {@code RUNNING}), or nothing is stored for it.
      * <p>
-     * A cancel ends this task before that, because the writer stores {@code CANCELED} after the task has ended. A delete of the stored
-     * stream waits for this, so that the final status does not bring back what it deleted.
-     * <p>
-     * A stream that ends without its writer being marked or failing never completes it: whoever waits needs a timeout.
+     * This task ends before that, because the writer stores the final status a moment after a cancel. A delete of the stored stream
+     * waits for this. A stream that ends without terminating its writer never completes it, so a waiter needs a timeout.
      */
     public SubscribableListener<Void> storedFinalStatus() {
         return storedFinalStatus;

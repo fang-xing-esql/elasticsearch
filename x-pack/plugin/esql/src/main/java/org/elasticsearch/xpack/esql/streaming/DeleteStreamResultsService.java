@@ -28,19 +28,13 @@ import java.util.Objects;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.createSystemIndexClient;
 
 /**
- * Deletes a stored ES|QL stream: cancels its stream task if it still runs on this node, then removes what is stored. The counterpart
- * of {@code DeleteAsyncResultsService}, with the same order: cancel first, so the writer stops before its documents are removed.
+ * Deletes a stored ES|QL stream: cancels its stream task if it runs on this node, waits for the writer to finish, then removes what is
+ * stored. The counterpart of {@code DeleteAsyncResultsService}.
  * <p>
- * The service does not check who the caller is, and must not be reachable from a REST or transport action until it does: see
- * {@link CancelStreamTaskService}, which has the same restriction.
+ * It does not check who the caller is, so like {@link CancelStreamTaskService} it must not be reachable from an action yet.
  * <p>
- * These things differ from the async service:
- * <ul>
- *   <li>Everything that is not a stored stream is a {@link ResourceNotFoundException} with the id as its message.</li>
- *   <li>A failure of the storage or of the cancel is passed on (a {@code 500}), not turned into a not-found, which would tell the
- *   client the result is gone while it may still be stored.</li>
- *   <li>After a cancel, the delete waits until the stream has its final status, see {@link #waitForFinalStatus}.</li>
- * </ul>
+ * Unlike the async service, a failure of the storage or of the cancel is passed on and not turned into a not-found, which would tell the
+ * client that the result is gone while it may still be stored.
  */
 public class DeleteStreamResultsService {
 
@@ -89,15 +83,13 @@ public class DeleteStreamResultsService {
      * The listener gets {@link AcknowledgedResponse#TRUE}, a {@link ResourceNotFoundException} when no stream is stored under the id,
      * or the failure of the storage or of the cancel.
      *
-     * @param forceRunning whether to delete a stream that has no stream task here and is still {@code RUNNING}. Without it that is a
-     *                     {@code 409}: the stream task may have ended on its own while its writer still writes, and the writer's final
-     *                     status would bring the metadata back. It is for a stream whose node has left the cluster, which nothing
-     *                     writes any more
+     * @param forceRunning whether to delete a {@code RUNNING} stream that has no stream task here. Without it that is a {@code 409},
+     *                     because its writer may still write and bring the metadata back. Set it for a stream whose node has left.
      */
     public void deleteStream(StreamId streamId, boolean forceRunning, ActionListener<AcknowledgedResponse> listener) {
         final String id = streamId.encoded();
         final ActionListener<AcknowledgedResponse> answer = listener.delegateResponse((l, e) -> l.onFailure(asFailure(id, e)));
-        // Read before the cancel: the task leaves the task manager when it ends.
+        // Looked up before the cancel, because the task leaves the task manager when it ends.
         final EsqlStreamQueryRequestTask task = taskManager.getTask(streamId.taskId().getId()) instanceof EsqlStreamQueryRequestTask t
             && t.streamId().equals(streamId) ? t : null;
         cancelService.cancel(streamId, answer.delegateFailureAndWrap((l, cancelled) -> {
@@ -110,7 +102,7 @@ public class DeleteStreamResultsService {
         }));
     }
 
-    /** No stream task was cancelled: delete what is stored. Nothing stored means there is no such stream. */
+    /** No stream task was cancelled: delete what is stored. */
     private void deleteStored(String id, boolean forceRunning, ActionListener<AcknowledgedResponse> listener) {
         getMetadata(id, listener.delegateFailureAndWrap((l, metadata) -> {
             if (metadata == null) {
@@ -122,15 +114,8 @@ public class DeleteStreamResultsService {
     }
 
     /**
-     * Deletes the stream once its writer has finished, after its stream task was cancelled.
-     * <p>
-     * The cancel ends the stream task. The writer is not part of it: when it learns that the stream task was cancelled it indexes the
-     * final status, and that write may still be on its way. It would bring the metadata of a deleted stream back. The task completes
-     * {@link EsqlStreamQueryRequestTask#storedFinalStatus()} when nothing more will be written, so this waits for that and reads the
-     * stored status once.
-     * <p>
-     * The wait has an end, because a stream that ends without its writer being marked never completes it: after the timeout the stream
-     * is deleted anyway.
+     * The cancel ends the stream task, but the writer stores its final status a moment later, and that write would bring back a deleted
+     * stream. So this waits for {@link EsqlStreamQueryRequestTask#storedFinalStatus()}, with a timeout in case it is never completed.
      */
     private void waitForFinalStatus(String id, EsqlStreamQueryRequestTask task, ActionListener<AcknowledgedResponse> listener) {
         final SubscribableListener<Void> finished = new SubscribableListener<>();
@@ -146,17 +131,17 @@ public class DeleteStreamResultsService {
         }));
     }
 
-    /** Reads the stored stream once, now that nothing more is coming, and deletes it. */
+    /** Nothing more is written, so the stored stream is read once and deleted. */
     private void deleteAfterFinished(String id, boolean timedOut, ActionListener<AcknowledgedResponse> listener) {
         getMetadata(id, listener.delegateFailureAndWrap((l, metadata) -> {
             if (metadata == null) {
-                // Another delete removed the stream, or nothing was stored. The stream task was cancelled, as the caller asked.
+                // Nothing is stored, or another delete was first. The stream task was cancelled, which is what the caller asked for.
                 l.onResponse(AcknowledgedResponse.TRUE);
                 return;
             }
             final boolean running = metadata.status() == StreamMetadata.Status.RUNNING;
             if (running && timedOut == false) {
-                // The writer finished and the status is not final: it failed, and its final status was dropped.
+                // The writer failed and dropped its final status.
                 logger.warn("stream [{}] has no final status after its writer finished, deleting it anyway", id);
             }
             deleteDocuments(metadata, running, true, l);
@@ -164,8 +149,8 @@ public class DeleteStreamResultsService {
     }
 
     /**
-     * @param cancelled whether this delete cancelled the stream task. Then a stream that is already gone is acknowledged: the caller's
-     *                  stream task was stopped. Otherwise another delete was first, which is a not-found
+     * @param cancelled whether this delete cancelled the stream task. If so a stream that is already gone is acknowledged, otherwise
+     *                  another delete was first and this one is a not-found
      */
     private void deleteDocuments(
         StreamMetadata metadata,
@@ -182,10 +167,7 @@ public class DeleteStreamResultsService {
         }));
     }
 
-    /**
-     * Reads the metadata of a stream. The listener gets {@code null} when nothing is stored under the id: the reader answers a missing
-     * document and a missing index with a {@link ResourceNotFoundException}, and a delete has to tell them from a failed read.
-     */
+    /** The listener gets {@code null} when nothing is stored under the id, which the reader reports as a not-found. */
     private void getMetadata(String id, ActionListener<StreamMetadata> listener) {
         new SystemIndexStreamReader(systemIndexClient()).getStreamMetadata(id, listener.delegateResponse((l, e) -> {
             if (e instanceof ResourceNotFoundException) {

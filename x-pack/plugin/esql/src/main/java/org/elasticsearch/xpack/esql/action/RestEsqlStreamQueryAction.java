@@ -257,7 +257,7 @@ public class RestEsqlStreamQueryAction extends BaseRestHandler {
                 keepAlive,
                 streamMetrics
             );
-            // The task of the query holds this, and the response listener completes it, see EsqlStreamQueryRequestTask#storedFinalStatus.
+            // Held by the task and completed by the response listener, see EsqlStreamQueryRequestTask#storedFinalStatus.
             SubscribableListener<Void> storedFinalStatus = new SubscribableListener<>();
             restListener.setStoredFinalStatus(storedFinalStatus);
             EsqlStreamQueryRequest streamRequest = new EsqlStreamQueryRequest(

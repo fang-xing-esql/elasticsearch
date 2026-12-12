@@ -60,9 +60,9 @@ import static org.hamcrest.Matchers.nullValue;
 
 /**
  * {@link DeleteStreamResultsService} against the real stream index and the real {@link TaskManager} of one node. The documents of a
- * stream are stored directly, as the writer of the stream POST does, and the stream tasks are registered tasks that end when they are
- * cancelled. Cancelling a stream task and reading its status is tested in {@code CancelStreamTaskServiceIT}, and deleting the documents
- * in {@code SystemIndexStreamDeleterIT}: this tests how the service puts them together.
+ * stream are stored directly, and the stream tasks are registered tasks that end when cancelled. The cancel and the deletion of the
+ * documents are tested in {@code CancelStreamTaskServiceIT} and {@code SystemIndexStreamDeleterIT}: this tests how the service puts
+ * them together.
  */
 public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
 
@@ -122,8 +122,7 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
         assertThat(((ElasticsearchStatusException) e).status(), is(RestStatus.CONFLICT));
         assertThat(StreamIndexTestUtils.metadata(client(), id).status(), is(StreamMetadata.Status.RUNNING));
 
-        // The page count is stored with the final status, so a forced delete of a stream without one cannot find the pages: they stay.
-        // SystemIndexStreamDeleter has a TODO for it.
+        // The page count is stored with the final status, so the pages of a forced delete stay. SystemIndexStreamDeleter has a TODO.
         assertThat(delete(service(client(nodeName)), id, true), is(AcknowledgedResponse.TRUE));
         assertNothingStored(id, 0);
     }
@@ -133,8 +132,7 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
     public void testStreamTaskIsCancelledAndTheFinalStatusIsWaitedFor() {
         EsqlStreamQueryRequestTask task = registerStreamTask();
         String id = storeStream(task, 2, null);
-        // The writer stores the final status a moment after the stream task has ended, as the POST's writer does. It is not always
-        // CANCELED: the stream may have completed or failed before the cancel reached it.
+        // The stream may have completed or failed before the cancel reached it, so the final status is not always CANCELED.
         Final finalStatus = randomFrom(Final.values());
         AtomicBoolean finalStatusStored = new AtomicBoolean();
         writerFinishesAfterCancel(task, () -> {
@@ -182,15 +180,14 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
             mockLog.assertAllExpectationsMatched();
         }
         assertThat(task.isCancelled(), is(true));
-        // The page count is stored with the final status, so a forced delete of a stream without one cannot find the pages: they stay.
-        // SystemIndexStreamDeleter has a TODO for it.
+        // The page count is stored with the final status, so the pages of a forced delete stay. SystemIndexStreamDeleter has a TODO.
         assertNothingStored(id, 0);
     }
 
     public void testFailedWriterDeletesWithForce() {
         EsqlStreamQueryRequestTask task = registerStreamTask();
         String id = storeStream(task, 2, null);
-        // The writer failed: it dropped its final status and completed the hook. The stored status is still RUNNING.
+        // The writer failed: it completed the hook without a final status.
         writerFinishesAfterCancel(task, () -> {});
         try (var mockLog = MockLog.capture(DeleteStreamResultsService.class)) {
             mockLog.addExpectation(
@@ -238,7 +235,7 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
                 super.doExecute(action, request, listener);
             }
         };
-        // The writer takes a second: a poll every 100 ms would read the index about ten times meanwhile.
+        // The writer takes a second, in which a poll every 100 ms would read the index about ten times.
         task.addListener(() -> threadPool.schedule(() -> {
             StreamIndexTestUtils.index(client(), metadata(id).canceled(10, 1, 1));
             task.storedFinalStatus().onResponse(null);
@@ -290,7 +287,7 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
     public void testUnparsableMetadataAfterTheWriterFinishedFailsTheDelete() {
         EsqlStreamQueryRequestTask task = registerStreamTask();
         String id = storeStream(task, 1, null);
-        // The stream task is cancelled while the status is still readable, then the writer stores a status this node does not know.
+        // The writer stores a status this node does not know.
         writerFinishesAfterCancel(task, () -> {
             try {
                 storeUnknownStatus(id);
@@ -307,7 +304,7 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
         String id = storeStream(task, 1, null);
         AtomicInteger gets = new AtomicInteger();
         IllegalStateException failure = new IllegalStateException("simulated failure of the read after the writer finished");
-        // The first get is the cancel's read of the status, the second is the one after the writer finished.
+        // The first get is the cancel's, the second is the one after the writer finished.
         Client client = new FilterClient(client(nodeName)) {
             @Override
             protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
@@ -355,10 +352,7 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
         return client().prepareGet(EsqlStreamResultsIndexDescriptor.INDEX, id).setRouting(id).get();
     }
 
-    /**
-     * What the POST's writer does after the stream task has ended: a moment later it stores what it has, and when that is acknowledged
-     * the hook of the task is completed. {@code stores} runs on another thread.
-     */
+    /** What the POST's writer does after a cancel: a moment later it stores what it has, then completes the task's hook. */
     private void writerFinishesAfterCancel(EsqlStreamQueryRequestTask task, Runnable stores) {
         task.addListener(() -> threadPool.schedule(() -> {
             stores.run();

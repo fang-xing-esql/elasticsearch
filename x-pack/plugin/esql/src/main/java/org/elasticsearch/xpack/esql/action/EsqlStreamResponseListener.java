@@ -203,7 +203,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     /** See {@link EsqlStreamQueryAction.ResultStream#limitFooter()}. {@code null} to build the line here. */
     private volatile Supplier<PageStreamPublisher.StreamFooter> limitFooter;
     private volatile SystemIndexStreamWriter writer;
-    /** See {@link EsqlStreamQueryRequestTask#storedFinalStatus()}. Never completed by a stream that has no such task. */
+    /** See {@link EsqlStreamQueryRequestTask#storedFinalStatus()}. */
     private volatile SubscribableListener<Void> storedFinalStatus = new SubscribableListener<>();
     private volatile Exception storeFailure;
     private volatile String streamId;
@@ -500,11 +500,10 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
             );
         }
         if (writer != null) {
-            // Both outcomes mean that nothing more will be stored. A failed writer may have left the status RUNNING: the one that waits
-            // reads the stored status.
+            // A failed writer is done too. Whoever waits reads the stored status, which it may have left RUNNING.
             writer.onFinished(ActionListener.running(() -> storedFinalStatus.onResponse(null)));
         } else {
-            // Nothing is stored for this stream, so there is no final status to wait for.
+            // Nothing is stored, so there is nothing to wait for.
             storedFinalStatus.onResponse(null);
         }
         resultStream.publisher().subscribe(subscriber);
@@ -592,7 +591,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                 p.failStream(e);
             }
             if (subscribed == false) {
-                // The stream never started, so no writer was created and nothing will be stored.
+                // The stream never started, so there is no writer.
                 storedFinalStatus.onResponse(null);
             }
         }

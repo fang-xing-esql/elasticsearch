@@ -217,10 +217,10 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
             default -> throw new AssertionError();
         }
         safeAwait(finished);
-        // The listener is called after the bulk with the final status was acknowledged, so it is stored on every copy of the shard.
+        // Called after the bulk was acknowledged, so the final status is on every copy.
         assertMetadata(streamId, expected);
 
-        // A listener added after that is called at once.
+        // A late listener is called at once.
         var late = new SubscribableListener<Void>();
         writer.onFinished(late);
         assertTrue(late.isDone());

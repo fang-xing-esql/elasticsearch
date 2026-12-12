@@ -53,10 +53,7 @@ public class EsqlStreamQueryRequest extends EsqlQueryRequest {
         this(source, resultStreamListener, dropNullColumns, preHeaderFailureFooterConsumer, new SubscribableListener<>());
     }
 
-    /**
-     * @param storedFinalStatus given to the task of the query, see {@link EsqlStreamQueryRequestTask#storedFinalStatus()}. The caller
-     *                          also gives it to the response listener, which completes it
-     */
+    /** @param storedFinalStatus given to the task, see {@link EsqlStreamQueryRequestTask#storedFinalStatus()} */
     EsqlStreamQueryRequest(
         EsqlQueryRequest source,
         ActionListener<EsqlStreamQueryAction.ResultStream> resultStreamListener,

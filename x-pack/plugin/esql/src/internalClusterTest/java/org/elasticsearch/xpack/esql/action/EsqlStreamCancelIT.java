@@ -170,7 +170,7 @@ public class EsqlStreamCancelIT extends AbstractPausableIntegTestCase {
                 assertThat("the writer has sent its final bulk request", held.size(), greaterThan(0));
             }
         });
-        // The task has ended and the final status is on its way: nothing is complete yet.
+        // The task has ended and the final status is on its way.
         assertThat(stream.task().storedFinalStatus().isDone(), equalTo(false));
         releaseHeldBulks();
         safeAwait(stream.task().storedFinalStatus());
