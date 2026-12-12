@@ -42,6 +42,8 @@ The writer knows when its last bulk is acknowledged (after every copy has it), b
 | `EsqlStreamResponseListener` | Completes it from the writer's `onFinished`, at once when no writer is created (`store: none`, or a stored read), and in `onFailure` when the stream never started |
 | `RestEsqlStreamQueryAction`, `EsqlStreamQueryRequest` | Create it and give it to the task (in `createTask`) and to the response listener. The writer is created lazily, after the task, so it cannot be passed to the task directly. The `ResultStream` record is left alone |
 
+The writer completes the hook on its own thread, in the thread context of the POST. The service restores the context of the delete's caller before it goes on.
+
 After the hook the service reads the metadata once:
 
 - final status: delete;
@@ -55,7 +57,7 @@ After the hook the service reads the metadata once:
 | `RUNNING`, no stream task | `409` unless `forceRunning` | The stream task may have ended on its own while its writer still writes, and the final row would bring the metadata back. A retry works once the final status is stored. The node-gone case passes `true` |
 | The writer does not finish in 30 s | `409`, nothing deleted | A late final row would bring the metadata back without its pages. The caller can retry. If the writer never finishes, a retry answers `409` again unless it passes `forceRunning` |
 | Page failures after the metadata is gone | Passed on as `500`, as `main`'s deleter does | The retry answers `404`. Acknowledging instead changes the deleter's contract, so it would be its own change |
-| Failures | Passed on and logged, a not-found becomes `ResourceNotFoundException(id)` | The async delete turns every failure into `404`, which says the result is gone while it may not be |
+| Failures | Passed on, a not-found becomes `ResourceNotFoundException(id)`. Only `5xx` failures are logged (`WARN`) | The async delete turns every failure into `404`, which says the result is gone while it may not be |
 
 ## Known limits
 

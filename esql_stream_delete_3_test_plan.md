@@ -33,6 +33,7 @@ One node, the real `TaskManager`. A stream task is a registered `EsqlStreamQuery
 | | `testStreamThatAnotherDeleteRemovedWhileWaitingIsAcknowledged` | The metadata is gone after the hook: acknowledged |
 | | `testFailedWriterDeletesWithForce` | The hook completes with the status still `RUNNING`: a `WARN`, deleted with `forceRunning` |
 | | `testWaitGivesUpWithAConflictAndDeletesNothing` | The hook never completes: `409` after the timeout, the task is cancelled, metadata and pages kept. After the final status is stored a retry deletes |
+| | `testDeleteContinuesInTheContextOfTheCallerAfterTheWriterFinished` | The hook is completed on another thread in another thread context (the POST's): the caller's listener still runs in the caller's context |
 | | `testTheIndexIsNotReadWhileWaiting` | Exactly two gets while the writer takes a second: the cancel's and the one after the hook |
 | Failures | `testFailedReadIsPassedOnAndNothingIsDeleted` | The failure is passed on, nothing is deleted, a retry works |
 | | `testStreamTaskIsNotCancelledWhenTheStatusCannotBeRead` | The task keeps running |

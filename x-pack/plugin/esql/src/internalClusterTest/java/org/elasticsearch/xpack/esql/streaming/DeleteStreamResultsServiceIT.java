@@ -22,6 +22,7 @@ import org.elasticsearch.action.get.GetRequest;
 import org.elasticsearch.action.get.GetResponse;
 import org.elasticsearch.action.get.TransportGetAction;
 import org.elasticsearch.action.index.IndexRequest;
+import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.master.AcknowledgedResponse;
 import org.elasticsearch.action.support.replication.TransportReplicationAction;
 import org.elasticsearch.client.internal.Client;
@@ -29,6 +30,7 @@ import org.elasticsearch.client.internal.FilterClient;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.core.TimeValue;
@@ -58,6 +60,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -228,6 +231,35 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
         String id = storeStream(task, 0, null);
         writerFinishesAfterCancel(task, () -> StreamIndexTestUtils.removeMetadata(client(), id));
         assertThat(delete(service(client(nodeName)), id, false), is(AcknowledgedResponse.TRUE));
+    }
+
+    public void testDeleteContinuesInTheContextOfTheCallerAfterTheWriterFinished() throws Exception {
+        EsqlStreamQueryRequestTask task = registerStreamTask();
+        String id = storeStream(task, 1, null);
+        ThreadContext threadContext = threadPool.getThreadContext();
+        String header = "x-test-who";
+        // The writer completes the hook on its own thread, in the context of the POST.
+        task.addListener(() -> {
+            Thread writer = new Thread(() -> {
+                try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+                    threadContext.putHeader(header, "the POST");
+                    StreamIndexTestUtils.index(client(), metadata(id).canceled(10, 1, 1));
+                    task.storedFinalStatus().onResponse(null);
+                }
+            });
+            writer.start();
+        });
+        PlainActionFuture<String> seen = new PlainActionFuture<>();
+        try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+            threadContext.putHeader(header, "the caller of the delete");
+            service(client(nodeName)).deleteStream(
+                task.streamId(),
+                false,
+                ActionListener.wrap(r -> seen.onResponse(threadContext.getHeader(header)), seen::onFailure)
+            );
+        }
+        assertThat(seen.get(30, TimeUnit.SECONDS), equalTo("the caller of the delete"));
+        assertNothingStored(id, 1);
     }
 
     public void testTheIndexIsNotReadWhileWaiting() {

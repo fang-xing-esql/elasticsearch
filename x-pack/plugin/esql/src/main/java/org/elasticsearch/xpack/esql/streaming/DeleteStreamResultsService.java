@@ -16,6 +16,7 @@ import org.elasticsearch.action.support.master.AcknowledgedResponse;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
@@ -126,20 +127,26 @@ public class DeleteStreamResultsService {
         final SubscribableListener<Void> finished = new SubscribableListener<>();
         task.storedFinalStatus().addListener(finished);
         finished.addTimeout(finalStatusTimeout, threadPool, threadPool.generic());
-        finished.addListener(
-            ActionListener.wrap(
-                ignored -> deleteAfterFinished(id, listener),
+        // The writer completes the hook on its own thread, in the context of the POST. The delete goes on in the context of its caller.
+        finished.addListener(new ActionListener<>() {
+            @Override
+            public void onResponse(Void ignored) {
+                ActionListener.run(listener, l -> deleteAfterFinished(id, l));
+            }
+
+            @Override
+            public void onFailure(Exception e) {
                 // Only the timeout fails it.
-                e -> listener.onFailure(
+                listener.onFailure(
                     new ElasticsearchStatusException(
                         "stream [{}] is not finished [{}] after its stream task was cancelled, try again",
                         RestStatus.CONFLICT,
                         id,
                         finalStatusTimeout
                     )
-                )
-            )
-        );
+                );
+            }
+        }, EsExecutors.DIRECT_EXECUTOR_SERVICE, threadPool.getThreadContext());
     }
 
     /** Nothing more is written, so the stored stream is read once and deleted. */
@@ -193,12 +200,18 @@ public class DeleteStreamResultsService {
         return createSystemIndexClient(client, projectResolver.getProjectId());
     }
 
-    /** A not-found becomes the same {@link ResourceNotFoundException} whatever its origin. Any other failure is logged and kept. */
+    /**
+     * A not-found becomes the same {@link ResourceNotFoundException} whatever its origin. Any other failure is kept, and logged unless
+     * it is one the client can act on, such as a conflict or a rejection.
+     */
     private static Exception asFailure(String id, Exception e) {
-        if (ExceptionsHelper.status(ExceptionsHelper.unwrapCause(e)) == RestStatus.NOT_FOUND) {
+        final RestStatus status = ExceptionsHelper.status(ExceptionsHelper.unwrapCause(e));
+        if (status == RestStatus.NOT_FOUND) {
             return new ResourceNotFoundException(id);
         }
-        logger.warn(() -> Strings.format("failed to delete stream [%s]", id), e);
+        if (status.getStatus() >= 500) {
+            logger.warn(() -> Strings.format("failed to delete stream [%s]", id), e);
+        }
         return e;
     }
 }
