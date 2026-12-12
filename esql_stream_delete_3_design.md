@@ -7,11 +7,13 @@ Branch `stream-delete-4-delete-stored-streams`, on `main`. It deletes a stored s
 `DeleteStreamResultsService.deleteStream(streamId, forceRunning, listener)` puts together things that are on `main` and one hook this PR adds on the POST side:
 
 ```
-CancelStreamTaskService.cancel(id)        -> true: a stream task was cancelled and has ended
-  true  -> wait for task.storedFinalStatus (30 s, else 409), read the metadata once, then delete
-  false -> SystemIndexStreamReader.getStreamMetadata
-             none -> 404
-             some -> SystemIndexStreamDeleter.delete(metadata, forceRunning)
+stream task of this stream on this node?
+  no  -> SystemIndexStreamReader.getStreamMetadata
+           none -> 404
+           some -> SystemIndexStreamDeleter.delete(metadata, forceRunning)
+  yes -> CancelStreamTaskService.cancel(id)
+           true  -> wait for task.storedFinalStatus (30 s, else 409), read the metadata once, then delete
+           false -> as "no" (the stream has a final status already, or the task ended on its own)
 ```
 
 Nothing calls the service: no action registers it, so the delete changes no behavior. **The caller is not checked.** `CancelStreamTaskService` has the same restriction, and the ownership check comes in front of both in a later PR.

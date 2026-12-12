@@ -90,14 +90,19 @@ public class DeleteStreamResultsService {
     public void deleteStream(StreamId streamId, boolean forceRunning, ActionListener<AcknowledgedResponse> listener) {
         final String id = streamId.encoded();
         final ActionListener<AcknowledgedResponse> answer = listener.delegateResponse((l, e) -> l.onFailure(asFailure(id, e)));
-        // Looked up before the cancel, because the task leaves the task manager when it ends.
+        // Looked up before the cancel, because the task leaves the task manager when it ends. Without a task, as in the async delete,
+        // there is nothing to cancel and the stored stream is deleted.
         final EsqlStreamQueryRequestTask task = taskManager.getTask(streamId.taskId().getId()) instanceof EsqlStreamQueryRequestTask t
             && t.streamId().equals(streamId) ? t : null;
+        if (task == null) {
+            deleteStored(id, forceRunning, answer);
+            return;
+        }
         cancelService.cancel(streamId, answer.delegateFailureAndWrap((l, cancelled) -> {
             if (cancelled) {
-                assert task != null : "a stream task was cancelled, so it was registered";
                 waitForFinalStatus(id, task, l);
             } else {
+                // The stream has a final status already, or its stream task ended on its own.
                 deleteStored(id, forceRunning, l);
             }
         }));
