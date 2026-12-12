@@ -29,6 +29,7 @@ All tests are in `DeleteStreamResultsServiceIT`, against the real `.esql-stream-
 | No stream task | `testStoredStreamIsDeletedWithItsPages` | Completed, failed or cancelled: metadata and pages are gone |
 | | `testExpiredStreamIsDeleted` | Expiry is not checked |
 | | `testRunningStreamWithoutStreamTaskIsAConflictUnlessForced` | `409` and nothing deleted; with `forceRunning` the metadata is deleted |
+| | `testStaleReplicaGivesAConflictThatARetryFixes` | The replica write of the final status is held, so one copy shows `RUNNING` and the other `COMPLETE` (read per node with `_only_nodes`, which proves the copies disagree). A delete whose read lands on the stale copy answers `409` and deletes nothing. After the write is released, the same delete works |
 | Stream task | `testStreamTaskIsCancelledAndTheFinalStatusIsWaitedFor` | The final status (complete, failed or cancelled, at random) is stored and then the hook completes, a moment after the task ended. The delete returns only after the hook, deletes the pages too, and nothing comes back |
 | | `testStreamTaskWhoseMetadataIsNotStoredYetIsCancelledAndWhatTheWriterStoresIsDeleted` | The writer stores metadata, a page and the final status after the cancel; all of it is deleted |
 | | `testNothingStoredAfterTheCancelIsAcknowledged` | A stream task that stored nothing (hook completed): acknowledged |

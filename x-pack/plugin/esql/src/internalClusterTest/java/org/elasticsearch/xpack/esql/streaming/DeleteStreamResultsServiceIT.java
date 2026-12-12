@@ -15,17 +15,24 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequest;
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.ActionType;
+import org.elasticsearch.action.NoShardAvailableActionException;
+import org.elasticsearch.action.bulk.BulkShardRequest;
+import org.elasticsearch.action.bulk.TransportShardBulkAction;
+import org.elasticsearch.action.get.GetRequest;
 import org.elasticsearch.action.get.GetResponse;
 import org.elasticsearch.action.get.TransportGetAction;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.support.master.AcknowledgedResponse;
+import org.elasticsearch.action.support.replication.TransportReplicationAction;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.FilterClient;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.common.xcontent.XContentHelper;
+import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
@@ -33,6 +40,7 @@ import org.elasticsearch.tasks.TaskAwareRequest;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.tasks.TaskManager;
 import org.elasticsearch.test.MockLog;
+import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.esql.action.AbstractEsqlIntegTestCase;
@@ -47,11 +55,13 @@ import java.io.UncheckedIOException;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
@@ -73,6 +83,13 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
     private ThreadPool threadPool;
     private TaskManager taskManager;
     private final List<Runnable> cleanups = new ArrayList<>();
+
+    @Override
+    protected Collection<Class<? extends Plugin>> nodePlugins() {
+        List<Class<? extends Plugin>> plugins = new ArrayList<>(super.nodePlugins());
+        plugins.add(MockTransportService.TestPlugin.class);
+        return plugins;
+    }
 
     @Before
     public void chooseNode() {
@@ -319,6 +336,54 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
         assertThat(StreamIndexTestUtils.metadata(client(), id) == null, is(false));
     }
 
+    /**
+     * A realtime get can be answered by any copy of the shard. When the replica has not got the final status yet, a read that lands on
+     * it sees a {@code RUNNING} stream while the primary has a final one. For a stream without a stream task that is a spurious
+     * {@code 409}, which a retry fixes once the replica has caught up. Nothing is deleted.
+     */
+    public void testStaleReplicaGivesAConflictThatARetryFixes() throws Exception {
+        internalCluster().ensureAtLeastNumDataNodes(2);
+        String id = storeStream(1, null);
+        ensureGreen(INDEX);
+        List<CheckedRunnable<Exception>> held = holdTheNextReplicaWriteToTheStreamIndex();
+        Thread writer = new Thread(() -> StreamIndexTestUtils.index(client(), metadata(id).complete(false, 10, 1, 1)));
+        writer.start();
+        try {
+            assertBusy(() -> {
+                synchronized (held) {
+                    assertThat("the replica write of the final status is held", held.size(), is(1));
+                }
+            });
+            // The proof that the copies disagree: one node answers RUNNING, another COMPLETE.
+            String staleNode = null;
+            for (String name : internalCluster().getNodeNames()) {
+                String node = internalCluster().getInstance(ClusterService.class, name).localNode().getId();
+                StreamMetadata onNode = metadataOn(node, id);
+                if (onNode != null && onNode.status() == StreamMetadata.Status.RUNNING) {
+                    staleNode = node;
+                }
+            }
+            assertThat("a copy still shows RUNNING while the final status is on the other", staleNode, notNullValue());
+
+            Exception e = deleteFailure(service(readsOnNode(staleNode)), StreamId.decode(id), false);
+            assertThat(e, instanceOf(ElasticsearchStatusException.class));
+            assertThat(((ElasticsearchStatusException) e).status(), is(RestStatus.CONFLICT));
+            assertThat(StreamIndexTestUtils.pageExists(client(), id, 0), is(true));
+        } finally {
+            synchronized (held) {
+                for (CheckedRunnable<Exception> write : held) {
+                    write.run();
+                }
+                held.clear();
+            }
+            writer.join();
+            clearAllTransportRules();
+        }
+        // The replica has the final status now: the same delete works.
+        assertThat(delete(service(readsOnNode(null)), id, false), is(AcknowledgedResponse.TRUE));
+        assertNothingStored(id, 1);
+    }
+
     public void testListenerIsCompletedOnce() throws Exception {
         String id = storeStream(2, Final.COMPLETE);
         AtomicInteger completions = new AtomicInteger();
@@ -458,6 +523,64 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
                 } else {
                     super.doExecute(action, request, listener);
                 }
+            }
+        };
+    }
+
+    /** Holds the next write to a replica of the stream index, which is the one that is sent first, until the test runs it. */
+    private List<CheckedRunnable<Exception>> holdTheNextReplicaWriteToTheStreamIndex() {
+        List<CheckedRunnable<Exception>> held = new ArrayList<>();
+        AtomicBoolean taken = new AtomicBoolean();
+        for (String node : internalCluster().getNodeNames()) {
+            MockTransportService.getInstance(node)
+                .addRequestHandlingBehavior(TransportShardBulkAction.ACTION_NAME + "[r]", (handler, request, channel, task) -> {
+                    boolean toTheStreamIndex = request instanceof TransportReplicationAction.ConcreteShardRequest<?> concrete
+                        && concrete.getRequest() instanceof BulkShardRequest bulk
+                        && bulk.index().startsWith(INDEX);
+                    if (toTheStreamIndex && taken.compareAndSet(false, true)) {
+                        synchronized (held) {
+                            held.add(() -> handler.messageReceived(request, channel, task));
+                        }
+                    } else {
+                        handler.messageReceived(request, channel, task);
+                    }
+                });
+        }
+        return held;
+    }
+
+    private void clearAllTransportRules() {
+        for (String node : internalCluster().getNodeNames()) {
+            MockTransportService.getInstance(node).clearAllRules();
+        }
+    }
+
+    /** The stored metadata as the copy on this node shows it, or {@code null} when the node has no copy. */
+    private StreamMetadata metadataOn(String nodeId, String id) {
+        try {
+            GetResponse response = client().prepareGet(INDEX, id).setRouting(id).setPreference("_only_nodes:" + nodeId).get();
+            return response.isExists() ? StreamMetadataDocument.fromSource(response.getSourceAsMap()) : null;
+        } catch (NoShardAvailableActionException | IllegalArgumentException e) {
+            // the node has no copy of the shard
+            return null;
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    /** A client of the node whose gets are answered by the copy on the given node, or by any copy when it is {@code null}. */
+    private Client readsOnNode(String nodeId) {
+        return new FilterClient(client(nodeName)) {
+            @Override
+            protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
+                ActionType<Response> action,
+                Request request,
+                ActionListener<Response> listener
+            ) {
+                if (nodeId != null && action == TransportGetAction.TYPE) {
+                    ((GetRequest) request).preference("_only_nodes:" + nodeId);
+                }
+                super.doExecute(action, request, listener);
             }
         };
     }
