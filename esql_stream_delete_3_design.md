@@ -2,9 +2,19 @@
 
 Branch `stream-delete-4-delete-stored-streams`, on `main`. It deletes a stored stream. If the stream still has a running stream task, it cancels the task first, waits until the writer has stored the final status (the writer stores `CANCELED` a moment after the task ends), and only then deletes. The wait is a callback from the writer, not a poll of the index. Test plan: `esql_stream_delete_3_test_plan.md`.
 
-## What it does
+## The flow, and which part is in this PR
 
-`DeleteStreamResultsService.deleteStream(streamId, forceRunning, listener)` puts together things that are on `main` and one hook this PR adds on the POST side:
+```
+transport action (a later PR)             any node
+  decode the stream id                    malformed -> 404
+  the node in the id is this node         -> run the service here
+  the node in the id has left             -> run the service here with forceRunning=true
+  otherwise                               -> forward the request to the node in the id
+```
+
+The routing is not in this PR. The service assumes it runs on the node in the stream id: it looks only at the local task manager, and matches the task by the whole stream id, so a task with the same number on another node is never found. Run on the wrong node it would find no task, cancel nothing, and answer `409` for a `RUNNING` stream. That is why the routing comes first.
+
+`DeleteStreamResultsService.deleteStream(streamId, forceRunning, listener)` is this PR. It puts together things that are on `main` and one hook this PR adds on the POST side:
 
 ```
 stream task of this stream on this node?
@@ -16,7 +26,7 @@ stream task of this stream on this node?
            false -> as "no" (the stream has a final status already, or the task ended on its own)
 ```
 
-Nothing calls the service: no action registers it, so the delete changes no behavior. **The caller is not checked.** `CancelStreamTaskService` has the same restriction, and the ownership check comes in front of both in a later PR.
+Nothing calls the service yet, so the delete changes no behavior. **The caller is not checked.** `CancelStreamTaskService` has the same restriction, and the ownership check comes in front of both in a later PR.
 
 ## The wait for the final status
 
