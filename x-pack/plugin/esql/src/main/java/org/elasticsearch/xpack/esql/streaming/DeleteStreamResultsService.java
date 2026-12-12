@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.streaming;
 
+import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.action.ActionListener;
@@ -115,24 +116,30 @@ public class DeleteStreamResultsService {
 
     /**
      * The cancel ends the stream task, but the writer stores its final status a moment later, and that write would bring back a deleted
-     * stream. So this waits for {@link EsqlStreamQueryRequestTask#storedFinalStatus()}, with a timeout in case it is never completed.
+     * stream. So this waits for {@link EsqlStreamQueryRequestTask#storedFinalStatus()}. If it is not completed in time the delete fails
+     * with a {@code 409} and deletes nothing: a late final status would bring the metadata back without its pages. A retry can succeed.
      */
     private void waitForFinalStatus(String id, EsqlStreamQueryRequestTask task, ActionListener<AcknowledgedResponse> listener) {
         final SubscribableListener<Void> finished = new SubscribableListener<>();
         task.storedFinalStatus().addListener(finished);
         finished.addTimeout(finalStatusTimeout, threadPool, threadPool.generic());
-        finished.addListener(ActionListener.wrap(ignored -> deleteAfterFinished(id, false, listener), e -> {
-            logger.warn(
-                "stream [{}] was not finished by its writer [{}] after its stream task was cancelled, deleting it anyway",
-                id,
-                finalStatusTimeout
-            );
-            deleteAfterFinished(id, true, listener);
-        }));
+        finished.addListener(
+            ActionListener.wrap(
+                ignored -> deleteAfterFinished(id, listener),
+                e -> listener.onFailure(
+                    new ElasticsearchStatusException(
+                        "stream [{}] is not finished [{}] after its stream task was cancelled, try again",
+                        RestStatus.CONFLICT,
+                        id,
+                        finalStatusTimeout
+                    )
+                )
+            )
+        );
     }
 
     /** Nothing more is written, so the stored stream is read once and deleted. */
-    private void deleteAfterFinished(String id, boolean timedOut, ActionListener<AcknowledgedResponse> listener) {
+    private void deleteAfterFinished(String id, ActionListener<AcknowledgedResponse> listener) {
         getMetadata(id, listener.delegateFailureAndWrap((l, metadata) -> {
             if (metadata == null) {
                 // Nothing is stored, or another delete was first. The stream task was cancelled, which is what the caller asked for.
@@ -140,7 +147,7 @@ public class DeleteStreamResultsService {
                 return;
             }
             final boolean running = metadata.status() == StreamMetadata.Status.RUNNING;
-            if (running && timedOut == false) {
+            if (running) {
                 // The writer failed and dropped its final status.
                 logger.warn("stream [{}] has no final status after its writer finished, deleting it anyway", id);
             }

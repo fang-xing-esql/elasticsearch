@@ -164,24 +164,19 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
         assertNothingStored(id, 1);
     }
 
-    public void testWaitGivesUpAndDeletesWhenTheHookIsNeverCompleted() {
+    public void testWaitGivesUpWithAConflictAndDeletesNothing() {
         EsqlStreamQueryRequestTask task = registerStreamTask();
         String id = storeStream(task, 2, null);
-        try (var mockLog = MockLog.capture(DeleteStreamResultsService.class)) {
-            mockLog.addExpectation(
-                new MockLog.SeenEventExpectation(
-                    "timeout",
-                    DeleteStreamResultsService.class.getCanonicalName(),
-                    Level.WARN,
-                    "*was not finished by its writer*"
-                )
-            );
-            assertThat(delete(service(client(nodeName), SHORT_WAIT), id, false), is(AcknowledgedResponse.TRUE));
-            mockLog.assertAllExpectationsMatched();
-        }
+        Exception e = deleteFailure(service(client(nodeName), SHORT_WAIT), task.streamId(), false);
+        assertThat(e, instanceOf(ElasticsearchStatusException.class));
+        assertThat(((ElasticsearchStatusException) e).status(), is(RestStatus.CONFLICT));
         assertThat(task.isCancelled(), is(true));
-        // The page count is stored with the final status, so the pages of a forced delete stay. SystemIndexStreamDeleter has a TODO.
-        assertNothingStored(id, 0);
+        assertThat(metadata(id).status(), is(StreamMetadata.Status.RUNNING));
+        assertThat(StreamIndexTestUtils.pageExists(client(), id, 0), is(true));
+        // The writer finishes late. A retry finds no stream task and a stream that is final now, and deletes it.
+        StreamIndexTestUtils.index(client(), metadata(id).canceled(10, 2, 2));
+        assertThat(delete(service(client(nodeName)), id, false), is(AcknowledgedResponse.TRUE));
+        assertNothingStored(id, 2);
     }
 
     public void testFailedWriterDeletesWithForce() {

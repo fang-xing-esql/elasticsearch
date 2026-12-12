@@ -33,8 +33,8 @@ All tests are in `DeleteStreamResultsServiceIT`, against the real `.esql-stream-
 | | `testStreamTaskWhoseMetadataIsNotStoredYetIsCancelledAndWhatTheWriterStoresIsDeleted` | The writer stores metadata, a page and the final status after the cancel; all of it is deleted |
 | | `testNothingStoredAfterTheCancelIsAcknowledged` | A stream task that stored nothing (hook completed): acknowledged |
 | | `testStreamThatAnotherDeleteRemovedWhileWaitingIsAcknowledged` | The metadata is gone when the service reads it after the hook: acknowledged |
-| | `testFailedWriterDeletesWithForce` | The hook fails and the status is still `RUNNING`: a `WARN`, and the metadata is deleted with `force` |
-| | `testWaitGivesUpAndDeletesWhenTheHookIsNeverCompleted` | After the timeout the delete logs a `WARN` and deletes with `force`. The pages stay, see the known limits |
+| | `testFailedWriterDeletesWithForce` | The writer finished without a final status (the status is still `RUNNING`): a `WARN`, and the metadata is deleted with `force` |
+| | `testWaitGivesUpWithAConflictAndDeletesNothing` | The hook is never completed: after the timeout the delete fails with `409`, the stream task is cancelled, the metadata and pages are kept. After the writer stores its final status, a retry deletes the stream |
 | | `testTheIndexIsNotReadWhileWaiting` | The writer takes a second; the service sends exactly two gets, the cancel's read of the status and the read after the hook (a poll every 100 ms would send about ten) |
 | Failures | `testFailedReadIsPassedOnAndNothingIsDeleted` | A failing read is passed on unchanged, nothing is deleted, a retry works |
 | | `testStreamTaskIsNotCancelledWhenTheStatusCannotBeRead` | The stream task is left running when its status cannot be read |

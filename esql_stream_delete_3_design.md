@@ -8,7 +8,7 @@ Branch `stream-delete-4-delete-stored-streams`, on `main`. It deletes a stored s
 
 ```
 CancelStreamTaskService.cancel(id)        -> true: a stream task was cancelled and has ended
-  true  -> wait for task.onFinalStatusStored (timeout 30 s), read the metadata once, then delete
+  true  -> wait for task.storedFinalStatus (30 s, else 409), read the metadata once, then delete
   false -> SystemIndexStreamReader.getStreamMetadata
              none -> 404
              some -> SystemIndexStreamDeleter.delete(metadata, forceRunning)
@@ -36,10 +36,10 @@ The writer knows when its last bulk is acknowledged: `EscfBulkWriter.finish` com
 After a cancel the service waits on the task's listener with a timeout, then reads the metadata **once**:
 
 - final status: a normal delete (`forceRunning=false`);
-- still `RUNNING`: the writer failed, or the wait timed out. Log at `WARN` and delete with `force`, because nothing is coming that a delete could race with, or the writer is gone;
+- still `RUNNING`: the writer finished without storing a final status, because it failed. Log at `WARN` and delete with `force`: nothing more will be written, so nothing can bring the metadata back;
 - nothing stored: acknowledged, because the delete cancelled the stream task. That covers a stream task that stored nothing, and another delete that won.
 
-The timeout (30 s) is a safety net, not the normal path. A writer that failed, or a stream that ends without ever terminating its writer, never completes the hook.
+The timeout (30 s) is a safety net, not the normal path. A stream that ends without ever terminating its writer never completes the hook. **On timeout the delete fails with a `409` and deletes nothing.** The writer has not finished, so its final row, an `INDEX` of the metadata document, could arrive after the delete and bring the metadata back without its pages. The caller can retry. The trade-off: if the writer never finishes, a retry finds no stream task and a `RUNNING` stream, and answers `409` again unless it passes `forceRunning`.
 
 ### What this removes compared with polling
 
@@ -52,14 +52,14 @@ No poll loop, poll interval, or `metadataSeen` flag. No retry for a read that fi
 | Where does the hook live? | On the stream task, completed by the response listener | The cancel service finds the task; the response listener owns the writer |
 | `RUNNING` stream, no stream task | `409` unless the caller passes `forceRunning` | The stream task may have ended on its own while its writer still writes, and the final row would bring the metadata back. A retry succeeds once the final status is stored. The caller that knows the node of the stream has left passes `true` (the transport action) |
 | Page failures after the metadata is gone | Passed on as `500`, as `main`'s deleter does | The retry answers `404`. Acknowledging instead is a change in the deleter's contract, not in this service. Open: see below |
-| Timeout | 30 s, constant of the service | A guess. It is how long a delete hangs when the writer failed |
+| Timeout | 30 s, constant of the service. The delete fails with `409` and deletes nothing | A guess. Deleting anyway could be undone by a late final row, which leaves a stream with missing pages |
 | Failures | Passed on and logged at `WARN`, not-found becomes `ResourceNotFoundException(id)` | The async delete turns every failure into `404`, which says the result is gone while it may not be |
 
 ## Known limits
 
-- **Forced delete of a stream with no final status leaves its pages.** The page count is stored with the final status, so without it the deleter has no pages to delete (its own TODO). This is the timeout and writer-failed case, and the node-gone case.
+- **Forced delete of a stream with no final status leaves its pages.** The page count is stored with the final status, so without it the deleter has no pages to delete (its own TODO). This is the writer-failed case and the node-gone case.
 - **A stream task that ended by itself may still be writing**, and a delete in that window answers `409`, which is the point of `forceRunning=false`. The hook does not help: no cancel happened, so the service does not wait for it. Not reproduced.
-- **A path of the response listener that ends a stream without terminating its writer** makes the delete wait for the timeout. Complete and cancel are tested against a real POST; fail, `store: none`, never started and the store failure at the limit are not yet (the last one is `UNVERIFIED`: the listener cancels its subscription there and calls no `mark...`, but the writer has failed, and `reportFailure` completes the writer's listener with the failure, which completes the hook).
+- **A path of the response listener that ends a stream without terminating its writer** makes the delete wait for the timeout and fail with `409`. Complete and cancel are tested against a real POST; fail, `store: none`, never started and the store failure at the limit are not yet (the last one is `UNVERIFIED`: the listener cancels its subscription there and calls no `mark...`, but the writer has failed, and `reportFailure` completes the writer's listener with the failure, which completes the hook).
 
 ## Risk of the hook
 
