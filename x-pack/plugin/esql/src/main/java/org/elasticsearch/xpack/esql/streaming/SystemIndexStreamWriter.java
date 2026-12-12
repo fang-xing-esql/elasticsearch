@@ -196,8 +196,8 @@ public class SystemIndexStreamWriter {
 
     /**
      * Calls the listener when nothing more will be written: the bulk with the final status was acknowledged, so every copy of the shard
-     * has it. It fails when the writer failed, because the final status may have been dropped with the unsent rows. A listener added
-     * after that is called at once. A writer that was never terminated and did not fail never calls it.
+     * has it. It fails when the writer failed, which may have dropped the final status. A writer that is never terminated and does not
+     * fail never calls it.
      */
     public void onFinished(ActionListener<Void> listener) {
         finished.addListener(listener);

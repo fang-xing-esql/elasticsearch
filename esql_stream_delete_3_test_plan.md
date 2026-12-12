@@ -44,7 +44,7 @@ One node, the real `TaskManager`. A stream task is a registered `EsqlStreamQuery
 ## Not covered
 
 - Page failures after the metadata is deleted: `SystemIndexStreamDeleterIT` covers the deleter.
-- `testFinalRowIsTheLastWrite` in the writer's tests, which `onFinished` rests on.
+- That the final status row is the writer's last write, which `onFinished` rests on: a test for the writer, not written yet.
 - Forced delete finding the pages: waits for the deleter's TODO.
 - Ownership, routing and HTTP: later PRs.
 

@@ -337,9 +337,8 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
-     * A realtime get can be answered by any copy of the shard. When the replica has not got the final status yet, a read that lands on
-     * it sees a {@code RUNNING} stream while the primary has a final one. For a stream without a stream task that is a spurious
-     * {@code 409}, which a retry fixes once the replica has caught up. Nothing is deleted.
+     * A realtime get can be answered by a replica that does not have the final status yet. For a stream without a stream task that is a
+     * spurious {@code 409}: nothing is deleted, and a retry works once the replica has caught up.
      */
     public void testStaleReplicaGivesAConflictThatARetryFixes() throws Exception {
         internalCluster().ensureAtLeastNumDataNodes(2);
@@ -354,7 +353,7 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
                     assertThat("the replica write of the final status is held", held.size(), is(1));
                 }
             });
-            // The proof that the copies disagree: one node answers RUNNING, another COMPLETE.
+            // The copies disagree: one still answers RUNNING.
             String staleNode = null;
             for (String name : internalCluster().getNodeNames()) {
                 String node = internalCluster().getInstance(ClusterService.class, name).localNode().getId();
@@ -527,7 +526,7 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
         };
     }
 
-    /** Holds the next write to a replica of the stream index, which is the one that is sent first, until the test runs it. */
+    /** Holds the next write to a replica of the stream index until the test runs it. */
     private List<CheckedRunnable<Exception>> holdTheNextReplicaWriteToTheStreamIndex() {
         List<CheckedRunnable<Exception>> held = new ArrayList<>();
         AtomicBoolean taken = new AtomicBoolean();

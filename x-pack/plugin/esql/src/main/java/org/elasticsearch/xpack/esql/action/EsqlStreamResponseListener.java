@@ -500,7 +500,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
             );
         }
         if (writer != null) {
-            // A failed writer is done too. Whoever waits reads the stored status, which it may have left RUNNING.
+            // A failed writer is finished too. It may have left the stored status RUNNING.
             writer.onFinished(ActionListener.running(() -> storedFinalStatus.onResponse(null)));
         } else {
             // Nothing is stored, so there is nothing to wait for.

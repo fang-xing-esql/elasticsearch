@@ -41,7 +41,7 @@ public class DeleteStreamResultsService {
 
     private static final Logger logger = LogManager.getLogger(DeleteStreamResultsService.class);
 
-    /** How long a delete waits for the final status of a stream whose stream task it cancelled. */
+    /** How long a delete waits for the writer of a stream whose stream task it cancelled, before it fails with a {@code 409}. */
     static final TimeValue FINAL_STATUS_TIMEOUT = TimeValue.timeValueSeconds(30);
 
     private final CancelStreamTaskService cancelService;
@@ -82,7 +82,7 @@ public class DeleteStreamResultsService {
 
     /**
      * The listener gets {@link AcknowledgedResponse#TRUE}, a {@link ResourceNotFoundException} when no stream is stored under the id,
-     * or the failure of the storage or of the cancel.
+     * a {@code 409} when the stream may still be written, or the failure of the storage or of the cancel.
      *
      * @param forceRunning whether to delete a {@code RUNNING} stream that has no stream task here. Without it that is a {@code 409},
      *                     because its writer may still write and bring the metadata back. Set it for a stream whose node has left.
@@ -90,8 +90,7 @@ public class DeleteStreamResultsService {
     public void deleteStream(StreamId streamId, boolean forceRunning, ActionListener<AcknowledgedResponse> listener) {
         final String id = streamId.encoded();
         final ActionListener<AcknowledgedResponse> answer = listener.delegateResponse((l, e) -> l.onFailure(asFailure(id, e)));
-        // Looked up before the cancel, because the task leaves the task manager when it ends. Without a task, as in the async delete,
-        // there is nothing to cancel and the stored stream is deleted.
+        // Looked up before the cancel, because the task leaves the task manager when it ends.
         final EsqlStreamQueryRequestTask task = taskManager.getTask(streamId.taskId().getId()) instanceof EsqlStreamQueryRequestTask t
             && t.streamId().equals(streamId) ? t : null;
         if (task == null) {
@@ -108,7 +107,7 @@ public class DeleteStreamResultsService {
         }));
     }
 
-    /** No stream task was cancelled: delete what is stored. */
+    /** No stream task was cancelled, as in the async delete without a task: delete what is stored. */
     private void deleteStored(String id, boolean forceRunning, ActionListener<AcknowledgedResponse> listener) {
         getMetadata(id, listener.delegateFailureAndWrap((l, metadata) -> {
             if (metadata == null) {
@@ -120,9 +119,8 @@ public class DeleteStreamResultsService {
     }
 
     /**
-     * The cancel ends the stream task, but the writer stores its final status a moment later, and that write would bring back a deleted
-     * stream. So this waits for {@link EsqlStreamQueryRequestTask#storedFinalStatus()}. If it is not completed in time the delete fails
-     * with a {@code 409} and deletes nothing: a late final status would bring the metadata back without its pages. A retry can succeed.
+     * The writer stores its final status a moment after the cancel, and that write would bring back a deleted stream. So this waits for
+     * {@link EsqlStreamQueryRequestTask#storedFinalStatus()}. On a timeout the delete fails with a {@code 409} and deletes nothing.
      */
     private void waitForFinalStatus(String id, EsqlStreamQueryRequestTask task, ActionListener<AcknowledgedResponse> listener) {
         final SubscribableListener<Void> finished = new SubscribableListener<>();
@@ -131,6 +129,7 @@ public class DeleteStreamResultsService {
         finished.addListener(
             ActionListener.wrap(
                 ignored -> deleteAfterFinished(id, listener),
+                // Only the timeout fails it.
                 e -> listener.onFailure(
                     new ElasticsearchStatusException(
                         "stream [{}] is not finished [{}] after its stream task was cancelled, try again",
@@ -147,7 +146,7 @@ public class DeleteStreamResultsService {
     private void deleteAfterFinished(String id, ActionListener<AcknowledgedResponse> listener) {
         getMetadata(id, listener.delegateFailureAndWrap((l, metadata) -> {
             if (metadata == null) {
-                // Nothing is stored, or another delete was first. The stream task was cancelled, which is what the caller asked for.
+                // Nothing was stored, or another delete was first. The cancel is what the caller asked for.
                 l.onResponse(AcknowledgedResponse.TRUE);
                 return;
             }
