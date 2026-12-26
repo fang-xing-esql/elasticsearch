@@ -243,8 +243,10 @@ public class SystemIndexStreamDeleter {
      * TODO: remove a stream without one too, whose pages have to be found by a delete by query.
      *
      * @param streamId  the id of the stream to remove
-     * @param expiredBy epoch millis: a stream that expires later is left alone, as a read may have extended it
-     * @param listener  gets whether the stream was removed
+     * @param expiredBy epoch millis: a stream that expires then or later is left alone. A read at its expiration time still finds a
+     *                  stream, and a read may have extended it
+     * @param listener  gets whether the stream was removed: {@code false} if it was left alone, or if the index was not found when its
+     *                  metadata was to be deleted
      */
     public void reap(String streamId, long expiredBy, ActionListener<Boolean> listener) {
         SubscribableListener.<StreamMetadata>newForked(l -> tombstoneIfExpired(streamId, expiredBy, l))
@@ -260,10 +262,7 @@ public class SystemIndexStreamDeleter {
                     } else {
                         deletePages(streamId, 0, completion.pages(), pagesDeleted);
                     }
-                })
-                    .<Boolean>andThen(metadataDeleted -> deleteMetadata(streamId, metadataDeleted))
-                    .<Boolean>andThenApply(ignored -> true)
-                    .addListener(removed);
+                }).<Boolean>andThen(metadataDeleted -> deleteMetadata(streamId, metadataDeleted)).addListener(removed);
             })
             .addListener(listener);
     }
@@ -277,7 +276,7 @@ public class SystemIndexStreamDeleter {
     private void tombstoneIfExpired(String streamId, long expiredBy, ActionListener<StreamMetadata> listener) {
         reader.getStoredStream(streamId, ActionListener.wrap(stored -> {
             StreamMetadata metadata = stored.metadata();
-            if (metadata.expiration().toEpochMilli() > expiredBy) {
+            if (metadata.expiration().toEpochMilli() >= expiredBy) {
                 listener.onResponse(null);
             } else {
                 // a tombstone is written again: the replica may not have the one this read found, and must before a page is deleted

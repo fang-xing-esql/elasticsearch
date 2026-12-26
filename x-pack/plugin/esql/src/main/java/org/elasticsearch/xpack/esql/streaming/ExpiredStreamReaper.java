@@ -110,9 +110,9 @@ final class ExpiredStreamReaper {
     /** Searches the expired streams after {@code searchAfter}, reaps them, and repeats. */
     private void searchAndReap(Run run, @Nullable Object[] searchAfter, ActionListener<Void> listener) {
         int size = searchPageSize;
-        // pages have no expiration, so only metadata matches
+        // pages have no expiration, so only metadata matches. A read at its expiration time still finds a stream, so that one is left
         SearchSourceBuilder source = new SearchSourceBuilder().query(
-            QueryBuilders.rangeQuery(STREAM_EXPIRATION_TIME_FIELD).lte(run.nowMillis)
+            QueryBuilders.rangeQuery(STREAM_EXPIRATION_TIME_FIELD).lt(run.nowMillis)
         ).size(size).sort(STREAM_ID_FIELD, SortOrder.ASC).trackTotalHits(false);
         if (searchAfter != null) {
             source.searchAfter(searchAfter);
