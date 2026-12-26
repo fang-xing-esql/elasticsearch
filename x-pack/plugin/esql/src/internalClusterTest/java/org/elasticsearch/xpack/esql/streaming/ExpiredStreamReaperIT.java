@@ -136,7 +136,7 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
         setExpiration(canceled.id, now);
         setExpiration(complete.id, now - 1);
 
-        assertThat(run(reaper(node -> true, storeClient(), now)), equalTo(new Result(3, 3, 0, 0)));
+        assertThat(run(reaper(node -> true, storeClient(), now + 1)), equalTo(new Result(3, 3, 0, 0)));
 
         for (Writer writer : List.of(failed, canceled, complete)) {
             assertThat(storedDocuments(writer.id), equalTo(0L));
@@ -148,11 +148,12 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
         long expiration = System.currentTimeMillis();
         setExpiration(id, expiration);
 
-        assertThat(run(reaper(node -> true, storeClient(), expiration - 1)), equalTo(new Result(0, 0, 0, 0)));
+        // a read at its expiration time still finds the stream, see StreamSearchSecurity
+        assertThat(run(reaper(node -> true, storeClient(), expiration)), equalTo(new Result(0, 0, 0, 0)));
         assertThat(metadata(id), notNullValue());
         assertThat(pageExists(id, 0), is(true));
 
-        assertThat(run(reaper(node -> true, storeClient(), expiration)), equalTo(new Result(1, 1, 0, 0)));
+        assertThat(run(reaper(node -> true, storeClient(), expiration + 1)), equalTo(new Result(1, 1, 0, 0)));
         assertThat(storedDocuments(id), equalTo(0L));
     }
 
@@ -1024,10 +1025,25 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
     public void testRunAfterTheMetadataCouldNotBeDeleted() {
         String id = expiredStream(between(1, 5));
         AtomicBoolean fail = new AtomicBoolean(true);
-        ExpiredStreamReaper reaper = reaper(node -> true, failingDeletes(fail), System.currentTimeMillis());
+        Exception failure = new ElasticsearchException("simulated failure of the delete of the metadata");
+        ExpiredStreamReaper reaper = reaper(node -> true, failingDeletes(fail, failure), System.currentTimeMillis());
 
         assertThat(run(reaper), equalTo(new Result(1, 0, 0, 1)));
         assertThat(pageExists(id, 0), is(false));
+        assertThat(metadata(id), notNullValue());
+
+        fail.set(false);
+        assertThat(run(reaper), equalTo(new Result(1, 1, 0, 0)));
+        assertThat(storedDocuments(id), equalTo(0L));
+    }
+
+    public void testIndexNotFoundForTheMetadataIsNotARemoval() {
+        String id = expiredStream(between(0, 5));
+        AtomicBoolean fail = new AtomicBoolean(true);
+        Exception failure = new IndexNotFoundException(EsqlStreamResultsIndexDescriptor.INDEX);
+        ExpiredStreamReaper reaper = reaper(node -> true, failingDeletes(fail, failure), System.currentTimeMillis());
+
+        assertThat(run(reaper), equalTo(new Result(1, 0, 1, 0)));
         assertThat(metadata(id), notNullValue());
 
         fail.set(false);
@@ -1040,7 +1056,8 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
         Writer writer = createStream(streamId(randomNonNegativeLong())).append(1).append(1);
         setExpiration(writer.id, 0);
         AtomicBoolean fail = new AtomicBoolean(true);
-        ExpiredStreamReaper reaper = reaper(node -> false, failingDeletes(fail), System.currentTimeMillis());
+        Exception failure = new ElasticsearchException("simulated failure of the delete of the metadata");
+        ExpiredStreamReaper reaper = reaper(node -> false, failingDeletes(fail, failure), System.currentTimeMillis());
 
         assertThat(run(reaper), equalTo(new Result(1, 0, 1, 0)));
         assertThat(run(reaper), equalTo(new Result(1, 0, 0, 1)));
@@ -1342,8 +1359,8 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
         };
     }
 
-    /** Fails the delete of metadata, the only one outside a bulk. */
-    private Client failingDeletes(AtomicBoolean fail) {
+    /** Fails the delete of metadata, the only one outside a bulk, with {@code failure}. */
+    private Client failingDeletes(AtomicBoolean fail, Exception failure) {
         return new FilterClient(storeClient()) {
             @Override
             protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
@@ -1352,7 +1369,7 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
                 ActionListener<Response> listener
             ) {
                 if (request instanceof DeleteRequest && fail.get()) {
-                    listener.onFailure(new ElasticsearchException("simulated failure of the delete of the metadata"));
+                    listener.onFailure(failure);
                 } else {
                     super.doExecute(type, request, listener);
                 }
